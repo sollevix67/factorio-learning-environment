@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 from enum import Enum
 import argparse
 from pathlib import Path
-import questionary
 from dataclasses import asdict
 
 from .samplers import BeamSampler
@@ -508,6 +507,8 @@ class MCTSFactory:
     def _get_config_interactive(
         default_type=None, default_version=42
     ) -> Tuple[Union[BaseConfig, PlanningConfig, ChunkedConfig], SamplerConfig]:
+        import questionary
+
         mcts_type = (
             default_type
             or questionary.select(

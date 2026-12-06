@@ -1,7 +1,7 @@
 import logging
 from typing import Dict, List, Optional
 
-from a2a.types import AgentCard, Message, Part
+from fle.env.protocols.a2a.models import AgentCard, Message, Part
 from fle.agents.agent_abc import create_default_agent_card
 
 from fle.env.namespace import FactorioNamespace
@@ -57,17 +57,19 @@ class A2AFactorioNamespace(FactorioNamespace):
             logging.info(
                 f"Namespace {agent_id_str}: A2A handler registered successfully."
             )
-            self.called_setup = True
             # do this to reset the messages for the agent.
             self.load_messages([])
+            self.called_setup = True
 
         except Exception as e:
             logging.error(
                 f"Namespace {agent_id_str}: Failed to register A2A handler: {e}",
                 exc_info=True,
             )
-            self.a2a_handler = None  # Clear handler if registration failed
-            raise  # Re-raise the exception so instance.py can see it
+            await self.a2a_handler.__aexit__(None, None, None)
+            self.a2a_handler = None
+            self.called_setup = False
+            raise
 
     def get_messages(self) -> List[Dict]:
         """
@@ -93,7 +95,7 @@ class A2AFactorioNamespace(FactorioNamespace):
 
                 formatted_messages.append(
                     {
-                        "messageId": msg.messageId,
+                        "messageId": msg.message_id,
                         "sender": msg.metadata.get("sender", ""),
                         "message": content,
                         "timestamp": int(msg.metadata.get("timestamp", 0)),

@@ -11,7 +11,6 @@ import json
 import logging
 import os
 import time
-import traceback
 from pathlib import Path
 
 from inspect_ai.scorer import score
@@ -31,10 +30,12 @@ from inspect_ai.util import store_as, sandbox
 from jinja2 import Template
 
 from fle.eval.inspect.integration.solver import (
+    InvalidPolicyError,
     TrajectoryData,
+    parse_policy,
+    should_record_intermediate_score,
 )
 from fle.eval.tasks.task_definitions.lab_play.throughput_tasks import THROUGHPUT_TASKS
-from fle.agents.llm.parsing import parse_response
 from fle.env.gym_env.observation import Observation
 from fle.env.gym_env.observation_formatter import TreeObservationFormatter
 
@@ -91,6 +92,12 @@ async def _wait_for_bridge(timeout: int = 180):
     raise RuntimeError(f"Bridge service not ready after {timeout}s")
 
 
+async def _reset_bridge(task_key: str):
+    result = await _bridge_exec("reset", {"task_key": task_key})
+    if not result.get("task_key"):
+        raise RuntimeError("Rebuild the sandbox image with 'fle sandbox build --force'")
+
+
 async def _async_sleep(seconds):
     """Async sleep helper."""
     import asyncio
@@ -127,7 +134,7 @@ def factorio_sandbox_controlled_solver():
             await _wait_for_bridge()
 
             # Reset the environment
-            await _bridge_exec("reset")
+            await _reset_bridge(env_id)
 
             # Get system prompt from container
             prompt_resp = await _bridge_exec("system-prompt")
@@ -251,12 +258,7 @@ Analyze the current state and write a Python program using the FLE API to progre
                     state.messages.append(state.output.message)
 
                     # Parse program from response
-                    program = parse_response(state.output)
-                    if not program:
-                        raise Exception(
-                            "Could not parse program from model response. "
-                            "Be sure to wrap your code in ``` blocks."
-                        )
+                    program = parse_policy(state.output)
 
                     logger.info(
                         "Step %d: Generated %d char program",
@@ -273,7 +275,7 @@ Analyze the current state and write a Python program using the FLE API to progre
 
                     # Process execution results
                     program_output = exec_result.get("result", "No output captured")
-                    production_score = exec_result.get("production_score", 0)
+                    production_score = exec_result["score"]
                     production_scores.append(production_score)
                     reward = exec_result.get("reward", 0)
                     terminated = exec_result.get("terminated", False)
@@ -375,36 +377,39 @@ Continue to step {step + 2}."""
                     )
 
                     # Store intermediate progress
-                    trajectory_data = store_as(TrajectoryData)
-                    trajectory_data.production_score = production_score
-                    trajectory_data.current_score = production_score
-                    trajectory_data.total_steps = step + 1
-                    trajectory_data.steps = step_results
-                    trajectory_data.scores = production_scores
-                    trajectory_data.ticks = game_ticks
+                    if should_record_intermediate_score(len(step_results)):
+                        trajectory_data = store_as(TrajectoryData)
+                        trajectory_data.production_score = production_score
+                        trajectory_data.current_score = production_score
+                        trajectory_data.total_steps = step + 1
+                        trajectory_data.steps = step_results
+                        trajectory_data.scores = production_scores
+                        trajectory_data.ticks = game_ticks
 
-                    # Apply intermediate scoring
-                    try:
-                        from fle.eval.inspect.integration.scorers import (
-                            apply_intermediate_scoring,
-                        )
+                        # Apply intermediate scoring
+                        try:
+                            from fle.eval.inspect.integration.scorers import (
+                                apply_intermediate_scoring,
+                            )
 
-                        await apply_intermediate_scoring(
-                            state=state,
-                            step_num=step + 1,
-                            production_score=production_score,
-                            expected_score=quota,
-                            scores_history=production_scores,
-                        )
-                    except Exception as scoring_error:
-                        logger.warning("Intermediate scoring error: %s", scoring_error)
+                            await apply_intermediate_scoring(
+                                state=state,
+                                step_num=step + 1,
+                                production_score=production_score,
+                                expected_score=quota,
+                                scores_history=production_scores,
+                            )
+                        except Exception as scoring_error:
+                            logger.warning(
+                                "Intermediate scoring error: %s", scoring_error
+                            )
 
                     if terminated or truncated:
                         logger.info("Episode ended at step %d", step + 1)
                         state.complete = True
                         break
 
-                except Exception as step_error:
+                except InvalidPolicyError as step_error:
                     logger.error("Step %d error: %s", step + 1, step_error)
                     previous_feedback_content = f"Step {step + 1} error: {step_error}"
                     previous_feedback_image = None
@@ -415,6 +420,7 @@ Continue to step {step + 2}."""
             trajectory_data = store_as(TrajectoryData)
             trajectory_data.production_score = final_score
             trajectory_data.final_score = final_score
+            trajectory_data.current_score = final_score
             trajectory_data.total_steps = len(step_results)
             trajectory_data.steps = step_results
             trajectory_data.scores = production_scores
@@ -431,21 +437,9 @@ Continue to step {step + 2}."""
                 len(step_results),
             )
 
-        except Exception as e:
-            error_msg = (
-                f"Sandbox controlled solver error: {str(e)}\n{traceback.format_exc()}"
-            )
-            logger.error(error_msg)
-
-            trajectory_data = store_as(TrajectoryData)
-            trajectory_data.error = error_msg
-            trajectory_data.production_score = 0.0
-            trajectory_data.final_score = 0.0
-
-            state.output = ModelOutput(
-                completion=f"Error in controlled trajectory: {error_msg}",
-                model=metadata.get("model", "unknown") if metadata else "unknown",
-            )
+        except Exception:
+            logger.exception("Factorio evaluation failed")
+            raise
 
         return state
 
@@ -465,7 +459,6 @@ def factorio_sandbox_unbounded_solver():
     - Uses cumulative production score (total economic value)
     - No quota or target - maximize production
     - Designed for long trajectories (5000+ steps)
-    - Error recovery via game state rollback
     """
 
     async def solve(state: AgentState, *args, **kwargs) -> AgentState:
@@ -492,7 +485,7 @@ def factorio_sandbox_unbounded_solver():
             await _wait_for_bridge()
 
             # Reset environment
-            await _bridge_exec("reset")
+            await _reset_bridge(env_id)
 
             # Get system prompt
             prompt_resp = await _bridge_exec("system-prompt")
@@ -517,7 +510,6 @@ def factorio_sandbox_unbounded_solver():
             automated_production_scores = []
             step_results = []
             game_ticks = []
-            game_state_raws = []  # For error recovery
 
             previous_feedback_content = f"{original_user_message}\n\nAnalyze the current game state and begin your first action."
             previous_feedback_image = None
@@ -615,12 +607,7 @@ def factorio_sandbox_unbounded_solver():
                     state.messages.append(state.output.message)
 
                     # Parse program
-                    program = parse_response(state.output)
-                    if not program:
-                        raise Exception(
-                            "Could not parse program from model response. "
-                            "Be sure to wrap your code in ``` blocks."
-                        )
+                    program = parse_policy(state.output)
 
                     logger.info(
                         "Step %d: Generated %d char program",
@@ -631,37 +618,13 @@ def factorio_sandbox_unbounded_solver():
 
                     # Execute program INSIDE container
                     env_start = time.time()
-                    try:
-                        exec_result = await _bridge_exec(
-                            "execute",
-                            {"code": program.code, "agent_idx": 0},
-                            timeout=180,
-                        )
-                    except Exception as ee:
-                        logger.warning("Environment error: %s", ee)
-                        previous_feedback_content = f"Environment error: {ee}"
-                        previous_feedback_image = None
-                        # Attempt recovery from last game state
-                        if game_state_raws:
-                            try:
-                                await _bridge_exec(
-                                    "reset", {"game_state": game_state_raws[-1]}
-                                )
-                                logger.warning(
-                                    "Reset to previous game state after error"
-                                )
-                            except Exception:
-                                pass
-                        continue
+                    exec_result = await _bridge_exec(
+                        "execute",
+                        {"code": program.code, "agent_idx": 0},
+                        timeout=180,
+                    )
                     env_time = time.time() - env_start
                     env_execution_latencies.append(env_time)
-
-                    # Save game state for rollback
-                    game_state_raw = exec_result.get("game_state_raw")
-                    if game_state_raw:
-                        game_state_raws.append(game_state_raw)
-                        if len(game_state_raws) > 5:
-                            game_state_raws.pop(0)
 
                     policy_time = exec_result.get("policy_execution_time", 0.0)
                     policy_execution_latencies.append(float(policy_time))
@@ -796,37 +759,42 @@ def factorio_sandbox_unbounded_solver():
                     )
 
                     # Store intermediate progress
-                    trajectory_data = store_as(TrajectoryData)
-                    trajectory_data.production_score = production_score
-                    trajectory_data.automated_production_score = automated_score
-                    trajectory_data.current_score = production_score
-                    trajectory_data.total_steps = step + 1
-                    trajectory_data.steps = step_results
-                    trajectory_data.scores = production_scores
-                    trajectory_data.automated_scores = automated_production_scores
-                    trajectory_data.ticks = game_ticks
-                    trajectory_data.produced_item_types = list(produced_item_types_set)
-                    trajectory_data.researched_technologies = list(
-                        researched_technologies_set
-                    )
-                    trajectory_data.inference_latencies = inference_latencies
-                    trajectory_data.env_execution_latencies = env_execution_latencies
-                    trajectory_data.policy_execution_latencies = (
-                        policy_execution_latencies
-                    )
-                    trajectory_data.sleep_durations = sleep_durations
-                    trajectory_data.total_step_latencies = total_step_latencies
-                    trajectory_data.program_codes = program_codes
+                    if should_record_intermediate_score(len(step_results)):
+                        trajectory_data = store_as(TrajectoryData)
+                        trajectory_data.production_score = production_score
+                        trajectory_data.automated_production_score = automated_score
+                        trajectory_data.current_score = production_score
+                        trajectory_data.total_steps = step + 1
+                        trajectory_data.steps = step_results
+                        trajectory_data.scores = production_scores
+                        trajectory_data.automated_scores = automated_production_scores
+                        trajectory_data.ticks = game_ticks
+                        trajectory_data.produced_item_types = list(
+                            produced_item_types_set
+                        )
+                        trajectory_data.researched_technologies = list(
+                            researched_technologies_set
+                        )
+                        trajectory_data.inference_latencies = inference_latencies
+                        trajectory_data.env_execution_latencies = (
+                            env_execution_latencies
+                        )
+                        trajectory_data.policy_execution_latencies = (
+                            policy_execution_latencies
+                        )
+                        trajectory_data.sleep_durations = sleep_durations
+                        trajectory_data.total_step_latencies = total_step_latencies
+                        trajectory_data.program_codes = program_codes
 
-                    # Apply scoring
-                    await score(state)
+                        # Apply scoring
+                        await score(state)
 
                     if terminated or truncated:
                         logger.info("Episode ended at step %d", step + 1)
                         state.complete = True
                         break
 
-                except Exception as step_error:
+                except InvalidPolicyError as step_error:
                     logger.error("Step %d error: %s", step + 1, step_error)
                     previous_feedback_content = f"Step {step + 1} error: {step_error}"
                     previous_feedback_image = None
@@ -841,6 +809,7 @@ def factorio_sandbox_unbounded_solver():
             trajectory_data.production_score = final_score
             trajectory_data.automated_production_score = final_automated_score
             trajectory_data.final_score = final_score
+            trajectory_data.current_score = final_score
             trajectory_data.final_automated_score = final_automated_score
             trajectory_data.total_steps = len(step_results)
             trajectory_data.steps = step_results
@@ -887,21 +856,9 @@ def factorio_sandbox_unbounded_solver():
                 len(step_results),
             )
 
-        except Exception as e:
-            error_msg = (
-                f"Sandbox unbounded solver error: {str(e)}\n{traceback.format_exc()}"
-            )
-            logger.error(error_msg)
-
-            trajectory_data = store_as(TrajectoryData)
-            trajectory_data.error = error_msg
-            trajectory_data.production_score = 0.0
-            trajectory_data.final_score = 0.0
-
-            state.output = ModelOutput(
-                completion=f"Error in unbounded trajectory: {error_msg}",
-                model=metadata.get("model", "unknown") if metadata else "unknown",
-            )
+        except Exception:
+            logger.exception("Factorio evaluation failed")
+            raise
 
         return state
 

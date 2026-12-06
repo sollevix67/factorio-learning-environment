@@ -30,18 +30,13 @@ local function generate_agent_color(index, total_agents)
 end
 
 -- Create agent characters script
-storage.actions.create_agent_characters = function(num_agents)
-    -- delete all character entities on the surface
-    for _, entity in pairs(game.surfaces[1].find_entities_filtered{type = "character"}) do
-        entity.destroy()
-    end
-
-    -- Initialize agent characters table
-    for _, entity in pairs(game.surfaces[1].find_entities_filtered{type = "character"}) do
-        entity.destroy()
-    end
-    -- Destroy existing agent characters if they exist
-    if storage.agent_characters then
+storage.actions.create_agent_characters = function(num_agents, preserve_existing)
+    local surface = game.surfaces[1]
+    storage.agent_characters = storage.agent_characters or {}
+    if not preserve_existing then
+        for _, entity in pairs(surface.find_entities_filtered{type = "character"}) do
+            entity.destroy()
+        end
         for _, char in pairs(storage.agent_characters) do
             if char and char.valid then
                 char.destroy()
@@ -50,23 +45,29 @@ storage.actions.create_agent_characters = function(num_agents)
         storage.agent_characters = {}
     end
     
-    -- Create new characters for each agent
+    -- Keep existing agents and their inventories when attaching to a live game.
     for i = 1, num_agents do
-        local char = game.surfaces[1].create_entity{
-            name = "character",
-            position = {x = 0, y = (i - 1) * 2},
-            force = game.forces.player
-        }
-        
-        -- Set colors for multi-agent scenarios
-        if num_agents > 1 then
-            char.color = generate_agent_color(i, num_agents)
+        local char = storage.agent_characters[i]
+        if not char or not char.valid then
+            local position = {x = 0, y = (i - 1) * 2}
+            if preserve_existing then
+                position = surface.find_non_colliding_position("character", position, 32, 0.5) or position
+            end
+            char = surface.create_entity{
+                name = "character",
+                position = position,
+                force = game.forces.player
+            }
+            if num_agents > 1 then
+                char.color = generate_agent_color(i, num_agents)
+            end
+            storage.agent_characters[i] = char
         end
-        
-        storage.agent_characters[i] = char
     end
 
     -- Set the first character as the main player
     player = storage.agent_characters[1]
-    player.surface.always_day=true
+    if not preserve_existing then
+        player.surface.always_day = true
+    end
 end

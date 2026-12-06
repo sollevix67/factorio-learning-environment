@@ -5,7 +5,7 @@ import aiohttp
 import asyncio
 from pydantic import BaseModel
 import requests
-from a2a.types import Message, Part, AgentCard, Role
+from fle.env.protocols.a2a.models import AgentCard, Message, Part, Role
 
 
 class A2AMessage(BaseModel):
@@ -38,33 +38,16 @@ class A2AProtocolHandler:
         self.max_retries = max_retries
         self.retry_delay = retry_delay
         self._is_registered = False
-        self._session: Optional[aiohttp.ClientSession] = None
         self._cleanup_lock = asyncio.Lock()
 
     async def __aenter__(self):
-        if self._session is None:
-            self._session = aiohttp.ClientSession()
         await self.register()
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         async with self._cleanup_lock:
-            try:
-                if self._is_registered:
-                    try:
-                        await self.unregister()
-                    except Exception as e:
-                        # Log but don't raise during cleanup
-                        print(f"Warning: Error during unregister: {str(e)}")
-                if self._session:
-                    try:
-                        await self._session.close()
-                    except Exception as e:
-                        print(f"Warning: Error closing session: {str(e)}")
-                    finally:
-                        self._session = None
-            except Exception as e:
-                print(f"Warning: Error during cleanup: {str(e)}")
+            if self._is_registered:
+                await self.unregister()
 
     def _make_sync_request(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
         if not self._is_registered:
@@ -98,11 +81,6 @@ class A2AProtocolHandler:
     async def _make_request(
         self, method: str, params: Dict[str, Any]
     ) -> Dict[str, Any]:
-        if not self._session:
-            raise RuntimeError(
-                "Session not initialized. Use 'async with' context manager."
-            )
-
         request_id = str(uuid.uuid4())
         request = {
             "jsonrpc": "2.0",
@@ -111,29 +89,33 @@ class A2AProtocolHandler:
             "id": request_id,
         }
 
-        for attempt in range(self.max_retries):
-            try:
-                async with self._session.post(
-                    self.server_url, json=request
-                ) as response:
-                    if response.status == 404:
-                        raise Exception(f"Endpoint not found: {self.server_url}")
+        async with aiohttp.ClientSession() as session:
+            for attempt in range(self.max_retries):
+                try:
+                    async with session.post(self.server_url, json=request) as response:
+                        if response.status == 404:
+                            raise Exception(f"Endpoint not found: {self.server_url}")
 
-                    result = await response.json()
-                    if "error" in result and result["error"] is not None:
-                        raise Exception(f"A2A protocol error: {result['error']}")
-                    return result.get("result", {})
-            except (aiohttp.ClientError, asyncio.TimeoutError):
-                if attempt == self.max_retries - 1:
-                    raise
-                await asyncio.sleep(self.retry_delay)
+                        result = await response.json()
+                        if "error" in result and result["error"] is not None:
+                            raise Exception(f"A2A protocol error: {result['error']}")
+                        return result.get("result", {})
+                except (aiohttp.ClientError, asyncio.TimeoutError):
+                    if attempt == self.max_retries - 1:
+                        raise
+                    await asyncio.sleep(self.retry_delay)
 
     async def register(self) -> None:
         """Register this agent with the A2A server"""
         try:
+            if isinstance(self.agent_card, AgentCard):
+                card = self.agent_card.model_dump(mode="json", by_alias=True)
+            else:
+                from google.protobuf.json_format import MessageToDict
+
+                card = MessageToDict(self.agent_card)
             await self._make_request(
-                "register",
-                {"agent_id": self.agent_id, "agent_card": self.agent_card.dict()},
+                "register", {"agent_id": self.agent_id, "agent_card": card}
             )
             self._is_registered = True
         except Exception as e:
@@ -166,18 +148,19 @@ class A2AProtocolHandler:
 
     def send_message(self, message: Message) -> None:
         """Send a message to another agent through the A2A server"""
+        metadata = message.metadata or {}
         self._make_sync_request(
             "send_message",
             {
                 "sender_id": self.agent_id,
-                "recipient_id": message.metadata.get("recipient"),
+                "recipient_id": metadata.get("recipient"),
                 "message": {
-                    "messageId": message.messageId,
-                    "role": str(message.role),
+                    "messageId": message.message_id,
+                    "role": message.role.value,
                     "parts": [
                         {"root": {"text": part.root.text}} for part in message.parts
                     ],
-                    "metadata": message.metadata,
+                    "metadata": metadata,
                 },
             },
         )
@@ -209,10 +192,10 @@ class A2AProtocolHandler:
         for msg in messages:
             server_messages.append(
                 {
-                    "messageId": msg.messageId,
-                    "role": str(msg.role),
+                    "messageId": msg.message_id,
+                    "role": msg.role.value,
                     "parts": [{"root": {"text": part.root.text}} for part in msg.parts],
-                    "metadata": msg.metadata,
+                    "metadata": msg.metadata or {},
                 }
             )
 

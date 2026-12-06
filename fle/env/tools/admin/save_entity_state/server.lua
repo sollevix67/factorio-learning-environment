@@ -20,20 +20,20 @@ end
 -- Main serialization function
 storage.actions.save_entity_state = function(player_index, distance, player_entities, resource_entities, items_on_ground)
     local surface = storage.agent_characters[player_index].surface
-    if player_entities then
-        entities = surface.find_entities_filtered({area={{-distance, -distance}, {distance, distance}}, force=storage.agent_characters[player_index].force})
-    else
-        if resource_entities then
-            entities = surface.find_entities({{-distance, -distance}, {distance, distance}})
-        else
-            entities = surface.find_entities_filtered({area={{-distance, -distance}, {distance, distance}}, force=storage.agent_characters[player_index].force})
-        end
+    local area
+    if distance ~= nil then
+        area = {{-distance, -distance}, {distance, distance}}
     end
+    local filter = {area=area}
+    if player_entities or not resource_entities then
+        filter.force = storage.agent_characters[player_index].force
+    end
+    local entities = surface.find_entities_filtered(filter)
 
     -- Always get items on ground if requested
     if items_on_ground then
         local ground_items = surface.find_entities_filtered({
-            area = {{-distance, -distance}, {distance, distance}},
+            area = area,
             name = "item-on-ground"
         })
         -- Merge the arrays

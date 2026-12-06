@@ -415,13 +415,13 @@ class FactorioGymEnv(gym.Env):
         return observation
 
     def step(
-        self, action: Action
+        self, action: Action | Dict[str, Any]
     ) -> Tuple[Dict[str, Any], float, bool, bool, Dict[str, Any]]:
         """
         Execute one step in the environment
 
         Args:
-            action: Action object
+            action: Action object or a dictionary with the same fields
 
         Returns:
             observation: The new observation as a dictionary matching the observation space
@@ -430,22 +430,34 @@ class FactorioGymEnv(gym.Env):
             truncated: Whether the episode is truncated
             info: Additional information
         """
-        assert isinstance(action, Action)
-        agent_idx = action.agent_idx
+        if isinstance(action, dict):
+            action = Action(**action)
+        if not isinstance(action, Action) or not isinstance(action.code, str):
+            raise TypeError("Expected an action with Python code as a string")
+        if not self.action_space["agent_idx"].contains(action.agent_idx):
+            raise ValueError(f"Invalid agent index: {action.agent_idx}")
+        agent_idx = int(action.agent_idx)
+
+        game_state = action.game_state
+        if isinstance(game_state, str):
+            game_state = GameState.parse_raw(game_state) if game_state else None
+        if game_state is not None and not isinstance(game_state, GameState):
+            raise TypeError("Expected a GameState or a serialized game state")
 
         self.instance.set_speed_and_unpause(self.instance_speed)
-        if action.game_state:
-            self.reset_instance(GameState.parse_raw(action.game_state.to_raw()))
+        if game_state is not None:
+            self.reset_instance(game_state)
 
         namespace = self.instance.namespaces[agent_idx]
+        start_score, _ = namespace.score()
         # Calculate fresh production flows at the beginning of the step
         start_production_flows = ProductionFlows.from_dict(
             namespace._get_production_stats()
         )
 
         # Execute the action
-        initial_score, eval_time, result = self.instance.eval(
-            action.code, agent_idx=agent_idx, timeout=120
+        action_score, eval_time, result = self.instance.eval(
+            action.code, agent_idx=agent_idx, timeout=120, raise_timeout=True
         )
         # Check for errors
         error_occurred = "error" in result.lower() or "exception: " in result.lower()
@@ -455,7 +467,7 @@ class FactorioGymEnv(gym.Env):
         if self.task:
             # First get the raw verification
             task_success = self.task.verify(
-                initial_score, self.instance, step_statistics={}
+                action_score, self.instance, step_statistics={}
             )
             # Then enhance the response with task output
             task_response = self.task.enhance_response_with_task_output(
@@ -470,7 +482,7 @@ class FactorioGymEnv(gym.Env):
         if task_success and REWARD_OVERRIDE_KEY in task_success.meta:
             reward = task_success.meta[REWARD_OVERRIDE_KEY]
         else:
-            reward = production_score - initial_score
+            reward = production_score - start_score
         reward = float(reward) - self.error_penalty
 
         output_game_state = GameState.from_instance(self.instance)
@@ -496,7 +508,7 @@ class FactorioGymEnv(gym.Env):
 
         # Get observation for the acting agent
         try:
-            observation = self.get_observation(action.agent_idx, response)
+            observation = self.get_observation(agent_idx, response)
         except Exception as e:
             raise Exception(f"Error getting observation: {e}") from e
 

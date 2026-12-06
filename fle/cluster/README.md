@@ -80,13 +80,16 @@ Each Factorio instance is configured with:
 - Resource limits: 1 CPU core and 1024MB memory
 - Shared scenarios directory
 - Unique UDP port for game traffic (starting at 34197)
-- Unique TCP port for RCON (starting at 27015)
+  - Unique TCP port for RCON bound to `127.0.0.1` (starting at 27000)
 - Choice of scenario (open_world or default_lab_scenario)
 
 ## Port Mappings
 
 - Game ports (UDP): 34197 + instance_number
 - RCON ports (TCP): 27000 + instance_number
+
+Set `FACTORIO_RCON_PASSWORD` in the launcher and client environments to use a
+custom password. Recreate existing containers to apply the loopback binding.
 
 ## Volume Mounts
 

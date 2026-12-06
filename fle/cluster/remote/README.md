@@ -35,7 +35,7 @@ The system deploys a fully managed Factorio server cluster with the following co
 - ECS Fargate cluster
 - Task Definition:
   - 1 vCPU, 2GB memory
-  - Factorio container image from public ECR
+  - Factorio 2.0.73 container image
   - EFS mount for scenarios
   - UDP port 34197 for game traffic
   - TCP port 27015 for RCON
@@ -64,13 +64,16 @@ The system deploys a fully managed Factorio server cluster with the following co
 
 ### Deployment
 
-1. Deploy the CloudFormation stack:
+1. Store the RCON password as a plain string in AWS Secrets Manager. Set
+   `RCON_SECRET_ARN` to the secret ARN and `FACTORIO_ADMIN_CIDR` to the IPv4
+   range used by the evaluation clients. Deploy the CloudFormation stack.
 
 ```bash
 aws cloudformation deploy \
   --template-file cluster.cloudformation.yaml \
   --stack-name factorio-cluster \
-  --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND
+  --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND \
+  --parameter-overrides FactorioAdminCIDR="$FACTORIO_ADMIN_CIDR" FactorioRconSecretArn="$RCON_SECRET_ARN"
 ```
 
 2. Create a `.env` file with:
@@ -78,6 +81,9 @@ aws cloudformation deploy \
 ```
 CLUSTER_NAME=FactorioCluster
 ```
+
+Set `FACTORIO_RCON_PASSWORD` in the environment of each evaluation client to
+the value stored in Secrets Manager.
 
 ### Server Management
 

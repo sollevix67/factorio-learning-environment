@@ -225,7 +225,7 @@ def step_change_tracker() -> Scorer:
     return score
 
 
-@scorer(metrics=[accuracy(), mean()])
+@scorer(metrics={"quota_achieved": [accuracy()], "throughput_proportion": [mean()]})
 def comprehensive_factorio_scorer() -> Scorer:
     """Comprehensive scorer combining all metrics."""
 
@@ -266,16 +266,13 @@ def comprehensive_factorio_scorer() -> Scorer:
                 (scores[i] - scores[i - 1] for i in range(1, len(scores))), default=0.0
             )
 
-            # Overall success metric for accuracy
-            success = quota_achieved
-
             explanation_parts = [
                 f"Score: {production_score:.2f}/{expected_score:.2f}",
                 f"Proportion: {throughput_proportion:.3f}",
                 f"Last change: {last_step_change:+.3f}",
                 f"Total change: {total_change:+.3f}",
                 f"Steps: {total_steps}",
-                f"Success: {success}",
+                f"Success: {quota_achieved}",
             ]
 
             if error:
@@ -284,10 +281,11 @@ def comprehensive_factorio_scorer() -> Scorer:
             explanation = ", ".join(explanation_parts)
 
             return Score(
-                value=str(
-                    throughput_proportion
-                ),  # Boolean for accuracy metric, proportion for mean
-                answer=str(1) if success else str(throughput_proportion),
+                value={
+                    "quota_achieved": quota_achieved,
+                    "throughput_proportion": throughput_proportion,
+                },
+                answer=str(1) if quota_achieved else str(throughput_proportion),
                 explanation=explanation,
                 metadata={
                     # Core metrics you requested
@@ -315,12 +313,7 @@ def comprehensive_factorio_scorer() -> Scorer:
 
         except Exception as e:
             logger.error(f"Error in comprehensive scorer: {e}")
-            return Score(
-                value=False,
-                answer="failure",
-                explanation=f"Scorer error: {str(e)}",
-                metadata={"scorer_error": str(e)},
-            )
+            raise
 
     return score
 

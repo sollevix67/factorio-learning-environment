@@ -4,14 +4,12 @@ from typing import List, Dict
 
 from fle.commons.models import ProductionFlows
 from fle.env.entities import Position
-from fle.env.gym_env.observation import Observation
 from fle.env.protocols._mcp.init import state, initialize_session
 from fle.env.protocols._mcp import mcp
 from fle.env.utils.controller_loader.system_prompt_generator import (
     SystemPromptGenerator,
 )
-from mcp.server.fastmcp import Image
-from mcp.types import ImageContent, Annotations
+from mcp.types import Annotations
 
 
 # ============== RESOURCES ==============
@@ -174,9 +172,15 @@ async def status() -> str:
     if not state.active_server:
         return await initialize_session(None)
 
-    server_id = state.active_server.tcp_port
-    if server_id in state.available_servers:
-        server = state.available_servers[server_id]
+    server = next(
+        (
+            server
+            for server in state.available_servers.values()
+            if state.matches_active_server(server)
+        ),
+        None,
+    )
+    if server is not None:
         vcs = state.get_vcs()
         commits = len(vcs.undo_stack) if vcs else 0
 
@@ -192,15 +196,16 @@ async def status() -> str:
 async def metrics() -> dict:
     """Production throughput statistics in the world"""
     if not state.active_server:
-        await initialize_session(None)
+        result = await initialize_session(None)
+        if not state.active_server:
+            return {"error": result}
 
     try:
-        res1: Observation = state.gym_env.get_observation()
-        flows1: ProductionFlows = res1.flows
+        namespace = state.active_server.first_namespace
+        flows1 = ProductionFlows.from_dict(namespace._get_production_stats())
         await asyncio.sleep(1)
 
-        res2: Observation = state.gym_env.get_observation()
-        flows2: ProductionFlows = res2.flows
+        flows2 = ProductionFlows.from_dict(namespace._get_production_stats())
 
         new_flows = ProductionFlows.get_new_flows(flows1, flows2)
 
@@ -221,8 +226,8 @@ async def warnings() -> list:
     return warnings
 
 
-@mcp.resource("fle://render/{center_x}/{center_y}/{radius}")
-async def render_at(center_x: str, center_y: str, radius: int = 32) -> ImageContent:
+@mcp.resource("fle://render/{center_x}/{center_y}/{radius}", mime_type="image/png")
+async def render_at(center_x: str, center_y: str, radius: int = 32) -> bytes:
     """
     Get a rendered image of the current factory state as a base64-encoded PNG.
 
@@ -231,7 +236,7 @@ async def render_at(center_x: str, center_y: str, radius: int = 32) -> ImageCont
         center_y: Y coordinate to center on
 
     Returns:
-        Base64-encoded PNG image data
+        PNG image data
     """
     if not state.active_server:
         raise Exception("No active Factorio server connection. Use status first.")
@@ -254,14 +259,7 @@ async def render_at(center_x: str, center_y: str, radius: int = 32) -> ImageCont
                 "Failed to render: Game state not properly initialized or player entity invalid"
             )
 
-        # Convert to base64
-
-        # buffer = io.BytesIO()
-        # img.save(buffer, format='PNG')
-        # img_data = base64.b64encode(buffer.getvalue()).decode('utf-8')
-        content = Image(data=img._repr_png_(), format="png").to_image_content()
-        # return f"data:image/png;base64,{img_data}"
-        return content
+        return img._repr_png_()
 
     except Exception as e:
         raise Exception(f"Error rendering: {str(e)}")

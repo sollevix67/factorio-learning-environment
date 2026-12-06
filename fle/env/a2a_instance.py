@@ -3,7 +3,7 @@ import logging
 from threading import Lock
 from typing import List, Optional
 
-from a2a.types import AgentCard
+from fle.env.protocols.a2a.models import AgentCard
 
 from fle.env import FactorioInstance
 
@@ -40,14 +40,18 @@ class A2AFactorioInstance(FactorioInstance):
         Usage:
             instance = await A2AFactorioInstance.create(address='localhost', agent_cards=[card1, card2], ...)
         """
-        cls._initialized = True
+        with cls._init_lock:
+            cls._initialized = True
+            try:
+                instance = cls(*args, **kwargs)
+            finally:
+                cls._initialized = False
         try:
-            instance = cls(*args, **kwargs)
-            cls._ensure_server_running()
             await instance.async_initialise(agent_cards=agent_cards)
-            return instance
-        finally:
-            cls._initialized = False  # Reset for next creation, even if an error occurs
+        except BaseException:
+            await instance.__aexit__(None, None, None)
+            raise
+        return instance
 
     async def __aenter__(self):
         """Async context manager entry"""
@@ -55,7 +59,10 @@ class A2AFactorioInstance(FactorioInstance):
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         """Async context manager exit"""
-        self.cleanup()
+        try:
+            await self._unregister_agents()
+        finally:
+            super().cleanup()
 
     @classmethod
     def _ensure_server_running(cls):
@@ -74,14 +81,19 @@ class A2AFactorioInstance(FactorioInstance):
 
     async def _unregister_agents(self):
         """Unregister all agents from the A2A server"""
-        for i, namespace in enumerate(self.namespaces):
+        for namespace in self.namespaces:
+            handler = namespace.a2a_handler
+            if handler is None:
+                continue
             try:
-                if hasattr(namespace, "a2a_handler") and namespace.a2a_handler:
-                    await namespace.a2a_handler.__aexit__(None, None, None)
+                await handler.__aexit__(None, None, None)
             except Exception as e:
                 logging.error(
-                    f"Instance {self.id}: Error during a2a_handler.__aexit__ for {getattr(namespace.a2a_handler, 'agent_id', f'agent_in_namespace_{i}')}: {e}"
+                    f"Instance {self.id}: Error unregistering {handler.agent_id}: {e}"
                 )
+            finally:
+                namespace.a2a_handler = None
+                namespace.called_setup = False
 
     async def async_initialise(self, agent_cards: Optional[List[AgentCard]] = None):
         """Initialize the instance with A2A support"""
@@ -96,20 +108,11 @@ class A2AFactorioInstance(FactorioInstance):
         super().initialise(fast=self.fast)
         # Setup A2A handlers for multi-agent using the namespace's async method
         server_url = self._ensure_server_running()
-        for i in range(self.num_agents):
-            try:
-                agent_card = (
-                    agent_cards[i] if agent_cards and i < len(agent_cards) else None
-                )
-                await self.namespaces[i].async_setup_default_a2a_handler(
-                    server_url, agent_card
-                )
-            except Exception as e:
-                agent_identifier = self.namespaces[i].agent_id
-                logging.error(
-                    f"Instance {self.id}: Error during namespace A2A setup for agent {agent_identifier}: {e}",
-                    exc_info=True,
-                )
+        for i, namespace in enumerate(self.namespaces):
+            agent_card = (
+                agent_cards[i] if agent_cards and i < len(agent_cards) else None
+            )
+            await namespace.async_setup_default_a2a_handler(server_url, agent_card)
 
         self._is_initialised = True
         logging.info(f"Instance {self.id}: async_initialise completed.")
@@ -117,22 +120,12 @@ class A2AFactorioInstance(FactorioInstance):
 
     def cleanup(self):
         """Clean up instance resources including A2A handlers"""
-        # Close A2A handlers
-        if self._is_initialised:
+        try:
             try:
-                # Create a new event loop for cleanup
-                temp_loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(temp_loop)
-
-                # Run the unregister function
-                temp_loop.run_until_complete(self._unregister_agents())
-
-                # Clean up the loop
-                temp_loop.close()
-            except Exception as e:
-                logging.error(
-                    f"Instance {self.id}: Error during A2A handler cleanup: {e}"
-                )
-
-        # Call parent cleanup
-        super().cleanup()
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                asyncio.run(self._unregister_agents())
+            else:
+                loop.create_task(self._unregister_agents())
+        finally:
+            super().cleanup()

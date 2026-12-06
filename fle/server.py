@@ -28,15 +28,15 @@ if __name__ == "__main__":
     )
 
     args = parser.parse_args()
+    if mcp is None:
+        parser.error("Install factorio-learning-environment[mcp] to run this server.")
 
     if args.transport == "stdio":
-        print("Starting Factorio MCP server with stdio transport")
+        print("Starting Factorio MCP server with stdio transport", file=sys.stderr)
         mcp.run(transport="stdio")
-    elif args.transport == "sse":
+    else:
         print(
-            f"Starting Factorio MCP server with SSE transport on {args.host}:{args.port}"
+            f"Starting Factorio MCP server with SSE transport on {args.host}:{args.port}",
+            file=sys.stderr,
         )
         mcp.run(transport="sse", host=args.host, port=args.port)
-    else:
-        print(f"Unknown transport: {args.transport}")
-        sys.exit(1)

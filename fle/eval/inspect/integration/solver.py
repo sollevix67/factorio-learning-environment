@@ -9,7 +9,6 @@ import logging
 import math
 import os
 import time
-import traceback
 from typing import List, Optional, Tuple
 
 from inspect_ai.scorer import score
@@ -41,6 +40,7 @@ from fle.eval.inspect.integration.simple_server_pool import (
     get_simple_server_pool,
 )
 from fle.eval.tasks.task_definitions.lab_play.throughput_tasks import THROUGHPUT_TASKS
+from fle.agents import Policy
 from fle.agents.llm.parsing import parse_response
 from fle.env.tools.agent.sleep.client import Sleep
 
@@ -49,6 +49,24 @@ import importlib.resources
 from pathlib import Path
 from jinja2 import Template
 import gymnasium as gym
+
+
+class InvalidPolicyError(ValueError):
+    """The model responded without an executable Python program."""
+
+
+def parse_policy(output: ModelOutput) -> Policy:
+    policy = parse_response(output)
+    if policy is None:
+        raise InvalidPolicyError(
+            "Could not parse a Python program. Wrap your code in a Python code block."
+        )
+    return policy
+
+
+def should_record_intermediate_score(completed_steps: int) -> bool:
+    # Full-history scoring at powers of two keeps the total work linear.
+    return completed_steps.bit_count() == 1
 
 
 def _load_prompt_template(filename: str) -> Template:
@@ -408,12 +426,7 @@ Analyze the current state and write a Python program using the FLE API to progre
                     state.messages.append(state.output.message)
 
                     # Extract Python program from the model response
-                    program = parse_response(state.output)
-
-                    if not program:
-                        raise Exception(
-                            "Could not parse program from model response. Be sure to wrap your code in ``` blocks."
-                        )
+                    program = parse_policy(state.output)
 
                     logger.info(
                         f"📝 Step {step + 1}: Generated {len(program.code)} char program"
@@ -421,18 +434,9 @@ Analyze the current state and write a Python program using the FLE API to progre
 
                     # Execute action in Factorio and capture results
                     action = Action(agent_idx=0, code=program.code)
-                    try:
-                        obs, reward, terminated, truncated, info = gym_env.step(action)
-                        # Clear enemies after each step to prevent interference
-                        gym_env.background_step()
-
-                    except Exception as ee:
-                        logger.warning(f"Environment error: {ee}")
-                        # Store error as feedback for next step instead of appending directly
-                        # This avoids contiguous user messages
-                        previous_feedback_content = f"Environment error: {ee}"
-                        previous_feedback_image = None
-                        continue
+                    obs, reward, terminated, truncated, info = gym_env.step(action)
+                    # Clear enemies after each step to prevent interference
+                    gym_env.background_step()
 
                     # Log execution details
                     logger.info(
@@ -589,33 +593,34 @@ Continue to step {step + 2}."""
                     )
 
                     # Store intermediate progress using typed store
-                    trajectory_data = store_as(TrajectoryData)
-                    trajectory_data.production_score = production_score
-                    trajectory_data.automated_production_score = automated_score
-                    trajectory_data.current_score = production_score
-                    trajectory_data.total_steps = step + 1
-                    trajectory_data.steps = step_results
-                    trajectory_data.scores = production_scores
-                    trajectory_data.automated_scores = automated_production_scores
-                    trajectory_data.ticks = game_ticks
+                    if should_record_intermediate_score(len(step_results)):
+                        trajectory_data = store_as(TrajectoryData)
+                        trajectory_data.production_score = production_score
+                        trajectory_data.automated_production_score = automated_score
+                        trajectory_data.current_score = production_score
+                        trajectory_data.total_steps = step + 1
+                        trajectory_data.steps = step_results
+                        trajectory_data.scores = production_scores
+                        trajectory_data.automated_scores = automated_production_scores
+                        trajectory_data.ticks = game_ticks
 
-                    # Apply intermediate scoring for real-time metrics tracking
-                    try:
-                        from fle.eval.inspect.integration.scorers import (
-                            apply_intermediate_scoring,
-                        )
+                        # Apply intermediate scoring for real-time metrics tracking
+                        try:
+                            from fle.eval.inspect.integration.scorers import (
+                                apply_intermediate_scoring,
+                            )
 
-                        await apply_intermediate_scoring(
-                            state=state,
-                            step_num=step + 1,
-                            production_score=production_score,
-                            expected_score=quota,
-                            scores_history=production_scores,
-                        )
-                    except Exception as scoring_error:
-                        logger.warning(
-                            f"Intermediate scoring error at step {step + 1}: {scoring_error}"
-                        )
+                            await apply_intermediate_scoring(
+                                state=state,
+                                step_num=step + 1,
+                                production_score=production_score,
+                                expected_score=quota,
+                                scores_history=production_scores,
+                            )
+                        except Exception as scoring_error:
+                            logger.warning(
+                                f"Intermediate scoring error at step {step + 1}: {scoring_error}"
+                            )
 
                     # Check for early termination
                     if terminated or truncated:
@@ -629,7 +634,7 @@ Continue to step {step + 2}."""
                         state.complete = True
                         break
 
-                except Exception as step_error:
+                except InvalidPolicyError as step_error:
                     logger.error(f"❌ Step {step + 1} error: {step_error}")
                     # Store error as feedback for next step instead of appending directly
                     # This avoids contiguous user messages
@@ -651,6 +656,7 @@ Continue to step {step + 2}."""
             trajectory_data.production_score = final_score
             trajectory_data.automated_production_score = final_automated_score
             trajectory_data.final_score = final_score
+            trajectory_data.current_score = final_score
             trajectory_data.final_automated_score = final_automated_score
             trajectory_data.total_steps = len(step_results)
             trajectory_data.steps = step_results
@@ -671,22 +677,9 @@ Continue to step {step + 2}."""
                 f"🎉 Controlled trajectory complete: {final_score:.1f} score after {len(step_results)} steps"
             )
 
-        except Exception as e:
-            error_msg = f"Controlled solver error: {str(e)}\n{traceback.format_exc()}"
-            logger.error(error_msg)
-
-            # Store error information using typed store
-            trajectory_data = store_as(TrajectoryData)
-            trajectory_data.error = error_msg
-            trajectory_data.production_score = 0.0
-            trajectory_data.automated_production_score = 0.0
-            trajectory_data.final_score = 0.0
-            trajectory_data.final_automated_score = 0.0
-
-            state.output = ModelOutput(
-                completion=f"Error in controlled trajectory: {error_msg}",
-                model=metadata.get("model", "unknown") if metadata else "unknown",
-            )
+        except Exception:
+            logger.exception("Factorio evaluation failed")
+            raise
 
         finally:
             # Clean up resources
@@ -806,7 +799,6 @@ def factorio_unbounded_solver():
             automated_production_scores = []  # Automated production scores (excluding harvested/crafted)
             step_results = []
             game_ticks = []  # Track game ticks at each step
-            game_states = []
 
             # Store previous step's feedback to combine with next step's prompt
             # This avoids contiguous user messages in the conversation
@@ -964,12 +956,7 @@ def factorio_unbounded_solver():
                     state.messages.append(state.output.message)
 
                     # Extract Python program from the model response
-                    program = parse_response(state.output)
-
-                    if not program:
-                        raise Exception(
-                            "Could not parse program from model response. Be sure to wrap your code in ``` blocks."
-                        )
+                    program = parse_policy(state.output)
 
                     logger.info(
                         f"📝 Step {step + 1}: Generated {len(program.code)} char program"
@@ -979,44 +966,25 @@ def factorio_unbounded_solver():
                     program_codes.append(program.code)
 
                     # Execute action in Factorio and capture results
-                    action = Action(
-                        agent_idx=0, code=program.code
-                    )  # , game_state=game_states[-1] if game_states else None
-                    try:
-                        # Track environment execution latency
-                        env_start = time.time()
-                        obs, reward, terminated, truncated, info = gym_env.step(action)
-                        env_time = time.time() - env_start
-                        env_execution_latencies.append(env_time)
+                    action = Action(agent_idx=AGENT_ID, code=program.code)
+                    # Track environment execution latency
+                    env_start = time.time()
+                    obs, reward, terminated, truncated, info = gym_env.step(action)
+                    env_time = time.time() - env_start
+                    env_execution_latencies.append(env_time)
 
-                        game_states.append(info["output_game_state"])
-
-                        # Get policy execution time from info (time for Python code execution)
-                        policy_time = info.get("policy_execution_time", 0.0)
-                        if policy_time:
-                            logger.warning(
-                                str(math.ceil(policy_time * 10) / 10)
-                                + " seconds to execute policy"
-                            )
-                            policy_execution_latencies.append(float(policy_time))
-
-                        # Get accumulated sleep duration for this step
-                        step_sleep_duration = Sleep.get_step_sleep_duration()
-                        sleep_durations.append(step_sleep_duration)
-                    except Exception as ee:
-                        logger.warning(f"Environment error: {ee} - {type(gym_env)}")
-                        # Store error as feedback for next step instead of appending directly
-                        # This avoids contiguous user messages
-                        previous_feedback_content = f"Environment error: {ee}"
-                        previous_feedback_image = None
-                        if not game_states:
-                            raise Exception(f"Environment error: {ee}") from ee
-
-                        gym_env.reset({"game_state": game_states.pop()})
+                    # Get policy execution time from info (time for Python code execution)
+                    policy_time = info.get("policy_execution_time", 0.0)
+                    if policy_time:
                         logger.warning(
-                            f"Resetting environment after error to previous game state: {ee}"
+                            str(math.ceil(policy_time * 10) / 10)
+                            + " seconds to execute policy"
                         )
-                        continue
+                        policy_execution_latencies.append(float(policy_time))
+
+                    # Get accumulated sleep duration for this step
+                    step_sleep_duration = Sleep.get_step_sleep_duration()
+                    sleep_durations.append(step_sleep_duration)
 
                     # Log execution details with latency info
                     logger.info(
@@ -1182,34 +1150,39 @@ def factorio_unbounded_solver():
                     )
 
                     # Store intermediate progress using typed store
-                    trajectory_data = store_as(TrajectoryData)
-                    trajectory_data.production_score = production_score
-                    trajectory_data.automated_production_score = automated_score
-                    trajectory_data.current_score = production_score
-                    trajectory_data.total_steps = step + 1
-                    trajectory_data.steps = step_results
-                    trajectory_data.scores = production_scores
-                    trajectory_data.automated_scores = automated_production_scores
-                    trajectory_data.ticks = game_ticks
-                    trajectory_data.produced_item_types = list(produced_item_types_set)
-                    trajectory_data.researched_technologies = list(
-                        researched_technologies_set
-                    )
+                    if should_record_intermediate_score(len(step_results)):
+                        trajectory_data = store_as(TrajectoryData)
+                        trajectory_data.production_score = production_score
+                        trajectory_data.automated_production_score = automated_score
+                        trajectory_data.current_score = production_score
+                        trajectory_data.total_steps = step + 1
+                        trajectory_data.steps = step_results
+                        trajectory_data.scores = production_scores
+                        trajectory_data.automated_scores = automated_production_scores
+                        trajectory_data.ticks = game_ticks
+                        trajectory_data.produced_item_types = list(
+                            produced_item_types_set
+                        )
+                        trajectory_data.researched_technologies = list(
+                            researched_technologies_set
+                        )
 
-                    # Store latency data
-                    trajectory_data.inference_latencies = inference_latencies
-                    trajectory_data.env_execution_latencies = env_execution_latencies
-                    trajectory_data.policy_execution_latencies = (
-                        policy_execution_latencies
-                    )
-                    trajectory_data.sleep_durations = sleep_durations
-                    trajectory_data.total_step_latencies = total_step_latencies
+                        # Store latency data
+                        trajectory_data.inference_latencies = inference_latencies
+                        trajectory_data.env_execution_latencies = (
+                            env_execution_latencies
+                        )
+                        trajectory_data.policy_execution_latencies = (
+                            policy_execution_latencies
+                        )
+                        trajectory_data.sleep_durations = sleep_durations
+                        trajectory_data.total_step_latencies = total_step_latencies
 
-                    # Store program codes for static analysis
-                    trajectory_data.program_codes = program_codes
+                        # Store program codes for static analysis
+                        trajectory_data.program_codes = program_codes
 
-                    # Apply scoring
-                    await score(state)
+                        # Apply scoring
+                        await score(state)
 
                     # For unbounded tasks, we don't terminate early based on quota
                     # Only terminate if the environment says so (e.g., crash, error)
@@ -1223,7 +1196,7 @@ def factorio_unbounded_solver():
                         state.complete = True
                         break
 
-                except Exception as step_error:
+                except InvalidPolicyError as step_error:
                     logger.error(f"❌ Step {step + 1} error: {step_error}")
                     # Store error as feedback for next step instead of appending directly
                     # This avoids contiguous user messages
@@ -1244,6 +1217,7 @@ def factorio_unbounded_solver():
             trajectory_data.production_score = final_score
             trajectory_data.automated_production_score = final_automated_score
             trajectory_data.final_score = final_score
+            trajectory_data.current_score = final_score
             trajectory_data.final_automated_score = final_automated_score
             trajectory_data.total_steps = len(step_results)
             trajectory_data.steps = step_results
@@ -1300,22 +1274,9 @@ def factorio_unbounded_solver():
                 f"🎉 Unbounded trajectory complete: {final_score:.1f} production score after {len(step_results)} steps"
             )
 
-        except Exception as e:
-            error_msg = f"Unbounded solver error: {str(e)}\n{traceback.format_exc()}"
-            logger.error(error_msg)
-
-            # Store error information using typed store
-            trajectory_data = store_as(TrajectoryData)
-            trajectory_data.error = error_msg
-            trajectory_data.production_score = 0.0
-            trajectory_data.automated_production_score = 0.0
-            trajectory_data.final_score = 0.0
-            trajectory_data.final_automated_score = 0.0
-
-            state.output = ModelOutput(
-                completion=f"Error in unbounded trajectory: {error_msg}",
-                model=metadata.get("model", "unknown") if metadata else "unknown",
-            )
+        except Exception:
+            logger.exception("Factorio evaluation failed")
+            raise
 
         finally:
             # Clean up resources

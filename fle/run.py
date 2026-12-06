@@ -6,9 +6,6 @@ import subprocess
 from pathlib import Path
 import importlib.resources
 
-# from fle.env.gym_env.run_eval import main as run_eval
-from fle.agents.data.sprites.download import download_sprites_from_hf, generate_sprites
-
 
 def fle_init():
     if Path(".env").exists():
@@ -24,23 +21,28 @@ def fle_init():
 
 
 def fle_cluster(args):
-    cluster_path = Path(__file__).parent / "cluster"
-    script = cluster_path / "run-envs.sh"
-    if not script.exists():
-        print(f"Cluster script not found: {script}", file=sys.stderr)
-        sys.exit(1)
-    cmd = [str(script)]
-    if args:
-        if args.cluster_command:
-            cmd.append(args.cluster_command)
-        if args.n:
-            cmd.extend(["-n", str(args.n)])
-        if args.s:
-            cmd.extend(["-s", args.s])
+    from fle.cluster.run_envs import ClusterManager
+
+    manager = ClusterManager()
+    command = args.cluster_command or "start"
+    legacy_compose = Path(__file__).with_name("cluster") / "docker-compose.yml"
+    if (
+        command != "start"
+        and not manager.compose_path.exists()
+        and legacy_compose.is_file()
+    ):
+        manager.compose_path = legacy_compose
     try:
-        subprocess.run(cmd, cwd=str(cluster_path), check=True)
+        if command == "start":
+            manager.start(args.n or 1, args.s or "default_lab_scenario")
+        elif command == "stop":
+            manager.stop()
+        elif command == "restart":
+            manager.restart()
+        elif command == "logs":
+            manager.logs(args.service)
     except subprocess.CalledProcessError as e:
-        print(f"Error running cluster script: {e}", file=sys.stderr)
+        print(f"Docker Compose failed: {e}", file=sys.stderr)
         sys.exit(e.returncode)
 
 
@@ -277,93 +279,41 @@ def fle_inspect_eval(args):
                     )
                     sys.exit(1)
 
-        # Check if Factorio servers are reachable before starting evaluation
-        # (skip for sandbox mode - each container manages its own server)
-        if not getattr(args, "sandbox", False):
-            print("Checking Factorio server availability...")
-            import socket
-            import time as _time
+        explicit_server = os.getenv("FACTORIO_SERVER_ADDRESS") and os.getenv(
+            "FACTORIO_SERVER_PORT"
+        )
+        if not getattr(args, "sandbox", False) and not explicit_server:
+            import time
+            from factorio_rcon import RCONBaseError, RCONClient
+            from fle.cluster.run_envs import ClusterManager, RCON_PASSWORD
+            from fle.commons.cluster_ips import get_local_container_ips
 
-            def check_port(host, port, timeout=2):
+            def rcon_ready(port):
                 try:
-                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                    sock.settimeout(timeout)
-                    result = sock.connect_ex((host, port))
-                    sock.close()
-                    return result == 0
-                except Exception:
+                    client = RCONClient("127.0.0.1", port, RCON_PASSWORD, timeout=1)
+                except (OSError, RCONBaseError):
                     return False
+                client.close()
+                return True
 
-            def _count_reachable(n):
-                found = []
-                for i in range(n):
-                    if check_port("localhost", 27000 + i, timeout=1):
-                        found.append(f"factorio_{i}")
-                return found
-
-            # Determine how many servers we need
-            needed = min(
-                args.limit or args.max_connections or 8,
-                32,
-            )
-            needed = max(needed, 1)
-
-            reachable_servers = _count_reachable(32)
-
-            if len(reachable_servers) >= needed:
-                print(
-                    f"Found {len(reachable_servers)} reachable Factorio server(s): {reachable_servers}"
-                )
-            else:
-                if reachable_servers:
-                    print(
-                        f"WARNING: Only {len(reachable_servers)} server(s) reachable, but {needed} needed."
-                    )
-                else:
-                    print("WARNING: No Factorio servers reachable.")
-
+            _, _, ports = get_local_container_ips()
+            needed = 1
+            if not ports:
+                connections = args.max_connections or 8
+                needed = max(1, min(args.limit or connections, connections, 32))
                 print(f"Auto-starting cluster with {needed} instance(s)...")
-                try:
-                    from fle.cluster.run_envs import ClusterManager
-
-                    manager = ClusterManager()
-                    manager.start(
-                        num_instances=needed,
-                        scenario=getattr(args, "scenario", "default_lab_scenario"),
+                ClusterManager().start(
+                    num_instances=needed,
+                    scenario=getattr(args, "scenario", "default_lab_scenario"),
+                )
+            deadline = time.monotonic() + 120
+            while sum(rcon_ready(port) for port in ports) < needed:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        "Factorio servers did not accept RCON connections"
                     )
-
-                    # Wait for servers to become reachable
-                    print(f"Waiting for {needed} server(s) to become reachable...")
-                    deadline = _time.time() + 120  # 2-minute timeout
-                    while _time.time() < deadline:
-                        reachable_servers = _count_reachable(needed)
-                        if len(reachable_servers) >= needed:
-                            break
-                        remaining = int(deadline - _time.time())
-                        print(
-                            f"   {len(reachable_servers)}/{needed} servers ready "
-                            f"({remaining}s remaining)...",
-                        )
-                        _time.sleep(5)
-
-                    if len(reachable_servers) >= needed:
-                        print(
-                            f"Cluster ready: {len(reachable_servers)} server(s) reachable"
-                        )
-                    else:
-                        print(
-                            f"WARNING: Timeout waiting for servers. Only {len(reachable_servers)}/{needed} reachable. "
-                            f"Proceeding - some samples may fail.",
-                            file=sys.stderr,
-                        )
-                except Exception as e:
-                    print(
-                        f"WARNING: Failed to auto-start cluster: {e}", file=sys.stderr
-                    )
-                    print(
-                        f"Start manually with: fle cluster start -n {needed}",
-                        file=sys.stderr,
-                    )
+                time.sleep(2)
+                _, _, ports = get_local_container_ips()
 
         if args.config:
             print(
@@ -409,6 +359,11 @@ def fle_inspect_eval(args):
 
 def fle_sprites(args):
     try:
+        from fle.agents.data.sprites.download import (
+            download_sprites_from_hf,
+            generate_sprites,
+        )
+
         # Download spritemaps from HuggingFace
         print("Downloading spritemaps...")
         success = download_sprites_from_hf(
@@ -435,7 +390,7 @@ def fle_sprites(args):
         sys.exit(1)
 
 
-SANDBOX_IMAGE = "fle-sandbox:latest"
+SANDBOX_IMAGE = "fle-sandbox:0.4.8"
 
 
 def _sandbox_image_exists() -> bool:
@@ -573,20 +528,22 @@ Examples:
   fle sandbox build --force  # Rebuild the sandbox Docker image
 
   # Other commands
-  fle eval --config configs/gym_run_config.json
-  fle cluster [start|stop|restart|help] [-n N] [-s SCENARIO]
+  fle cluster [start|stop|restart|logs|help] [-n N] [-s SCENARIO]
   fle sprites [--force] [--workers N]
         """,
     )
     subparsers = parser.add_subparsers(dest="command")
     parser_cluster = subparsers.add_parser(
-        "cluster", help="Setup Docker containers (run run-envs.sh)"
+        "cluster", help="Manage local Factorio containers"
     )
     parser_cluster.add_argument(
         "cluster_command",
         nargs="?",
-        choices=["start", "stop", "restart", "help"],
-        help="Cluster command (start/stop/restart/help)",
+        choices=["start", "stop", "restart", "logs", "help"],
+        help="Cluster command (start/stop/restart/logs/help)",
+    )
+    parser_cluster.add_argument(
+        "service", nargs="?", default="factorio_0", help="Service for logs"
     )
     parser_cluster.add_argument("-n", type=int, help="Number of Factorio instances")
     parser_cluster.add_argument(
@@ -594,7 +551,9 @@ Examples:
         type=str,
         help="Scenario (open_world or default_lab_scenario)",
     )
-    parser_eval = subparsers.add_parser("eval", help="Run experiment")
+    parser_eval = subparsers.add_parser(
+        "eval", help="Retired command, use inspect-eval"
+    )
     parser_eval.add_argument("--config", required=True, help="Path to run config JSON")
 
     parser_inspect = subparsers.add_parser(
@@ -775,7 +734,10 @@ Examples:
     if args.command:
         fle_init()
     if args.command == "cluster":
-        fle_cluster(args)
+        if args.cluster_command == "help":
+            parser_cluster.print_help()
+        else:
+            fle_cluster(args)
     elif args.command == "eval":
         fle_eval(args)
     elif args.command == "inspect-eval":

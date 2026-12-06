@@ -15,7 +15,7 @@ import itertools
 import random
 from datetime import datetime
 
-from fle.env.gym_env.config import GymRunConfig
+from fle.eval.algorithms.independent.config import GymRunConfig
 from fle.commons.db_client import get_next_version
 from fle.eval.analysis.database_analyzer import DatabaseAnalyzer
 from fle.eval.analysis.performance_metrics import PerformanceAnalyzer
@@ -821,7 +821,7 @@ class SweepManager:
             job_id: Job identifier for logging
         """
         # Import here to avoid circular imports
-        from fle.env.gym_env.run_eval import main as run_eval_main
+        from fle.eval.entrypoints.gym_eval import main as run_eval_main
 
         # Create temporary config file
         import tempfile

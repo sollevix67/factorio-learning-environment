@@ -21,7 +21,7 @@ class SaveEntityState(Tool):
     ) -> Union[List[Dict], str]:
         """
         Saves the current player entities on the map into a blueprint string
-        :arg: distance: Distance around the player to search for entities. Default is 100 tiles.
+        :arg: distance: Distance from the map origin, in tiles. Use None for the whole surface.
         :arg: player_entities: Whether or not to include player entities in the blueprint. Default is True.
         :arg: resource_entities: Whether or not to include resource entities in the blueprint. Default is False.
             Note: This is *enormously* expensive!

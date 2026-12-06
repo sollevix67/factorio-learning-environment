@@ -53,5 +53,9 @@ class FactorioContext:
     state: FactorioMCPState
 
 
+if _FASTMCP_AVAILABLE:
+    from . import prompts, resources, tools, version_control  # noqa: F401
+
+
 # Export mcp for other modules
 __all__ = ["mcp", "FactorioContext", "initialize_session", "shutdown_session", "state"]

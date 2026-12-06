@@ -16,7 +16,6 @@ Variants:
 import logging
 import os
 import time
-import traceback
 from typing import List, Optional
 
 from inspect_ai._util.content import ContentReasoning
@@ -47,6 +46,11 @@ from fle.env.utils.controller_loader.system_prompt_generator import (
 from fle.eval.inspect.integration.simple_server_pool import (
     get_simple_server_pool,
 )
+from fle.eval.inspect.integration.solver import (
+    InvalidPolicyError,
+    parse_policy,
+    should_record_intermediate_score,
+)
 from fle.eval.inspect.integration.solver_utils import (
     TrajectoryData,
     render_vision_image,
@@ -58,7 +62,6 @@ from fle.eval.inspect.integration.solver_utils import (
     log_latency_summary,
     get_base_system_prompt,
 )
-from fle.agents.llm.parsing import parse_response
 from fle.env.tools.agent.sleep.client import Sleep
 
 import importlib.resources
@@ -221,7 +224,6 @@ Now begin building your factory step by step."""
         production_scores = []
         step_results = []
         game_ticks = []
-        game_states = []
 
         # Achievement tracking - unique item types produced
         produced_item_types_set: set = set()
@@ -372,13 +374,7 @@ Progress: {(step / trajectory_length) * 100:.1f}% of trajectory complete
                     state.output = output
 
                 # Extract program
-                program = parse_response(output)
-
-                if not program:
-                    raise Exception(
-                        "Could not parse program from model response. "
-                        "Be sure to wrap your code in ``` blocks."
-                    )
+                program = parse_policy(output)
 
                 logger.info(
                     f"📝 Step {step + 1}: Generated {len(program.code)} char program"
@@ -386,36 +382,17 @@ Progress: {(step / trajectory_length) * 100:.1f}% of trajectory complete
 
                 # Execute action
                 action = Action(agent_idx=0, code=program.code)
-                try:
-                    env_start = time.time()
-                    obs, reward, terminated, truncated, info = gym_env.step(action)
-                    env_time = time.time() - env_start
-                    env_execution_latencies.append(env_time)
+                env_start = time.time()
+                obs, reward, terminated, truncated, info = gym_env.step(action)
+                env_time = time.time() - env_start
+                env_execution_latencies.append(env_time)
 
-                    game_states.append(info["output_game_state"])
+                policy_time = info.get("policy_execution_time", 0.0)
+                if policy_time:
+                    policy_execution_latencies.append(float(policy_time))
 
-                    policy_time = info.get("policy_execution_time", 0.0)
-                    if policy_time:
-                        policy_execution_latencies.append(float(policy_time))
-
-                    step_sleep_duration = Sleep.get_step_sleep_duration()
-                    sleep_durations.append(step_sleep_duration)
-                except Exception as ee:
-                    logger.warning(f"Environment error: {ee}")
-                    if use_hud_mode:
-                        last_program_code = program.code
-                        last_program_output = f"ERROR: {ee}"
-                        last_flow_str = None
-                    else:
-                        state.messages.append(
-                            ChatMessageUser(content=f"Environment error: {ee}")
-                        )
-
-                    if not game_states:
-                        raise Exception(f"Environment error: {ee}") from ee
-
-                    gym_env.reset({"game_state": game_states.pop()})
-                    continue
+                step_sleep_duration = Sleep.get_step_sleep_duration()
+                sleep_durations.append(step_sleep_duration)
 
                 logger.info(
                     f"🎮 Step {step + 1}: reward={reward}, terminated={terminated}, "
@@ -573,24 +550,27 @@ Continue to step {step + 2}."""
                 )
 
                 # Store progress
-                trajectory_data = store_as(TrajectoryData)
-                trajectory_data.production_score = production_score
-                trajectory_data.current_score = production_score
-                trajectory_data.total_steps = step + 1
-                trajectory_data.steps = step_results
-                trajectory_data.scores = production_scores
-                trajectory_data.ticks = game_ticks
-                trajectory_data.produced_item_types = list(produced_item_types_set)
-                trajectory_data.researched_technologies = list(
-                    researched_technologies_set
-                )
-                trajectory_data.inference_latencies = inference_latencies
-                trajectory_data.env_execution_latencies = env_execution_latencies
-                trajectory_data.policy_execution_latencies = policy_execution_latencies
-                trajectory_data.sleep_durations = sleep_durations
-                trajectory_data.total_step_latencies = total_step_latencies
+                if should_record_intermediate_score(len(step_results)):
+                    trajectory_data = store_as(TrajectoryData)
+                    trajectory_data.production_score = production_score
+                    trajectory_data.current_score = production_score
+                    trajectory_data.total_steps = step + 1
+                    trajectory_data.steps = step_results
+                    trajectory_data.scores = production_scores
+                    trajectory_data.ticks = game_ticks
+                    trajectory_data.produced_item_types = list(produced_item_types_set)
+                    trajectory_data.researched_technologies = list(
+                        researched_technologies_set
+                    )
+                    trajectory_data.inference_latencies = inference_latencies
+                    trajectory_data.env_execution_latencies = env_execution_latencies
+                    trajectory_data.policy_execution_latencies = (
+                        policy_execution_latencies
+                    )
+                    trajectory_data.sleep_durations = sleep_durations
+                    trajectory_data.total_step_latencies = total_step_latencies
 
-                await score(state)
+                    await score(state)
 
                 if terminated or truncated:
                     logger.info(
@@ -600,7 +580,7 @@ Continue to step {step + 2}."""
                     state.complete = True
                     break
 
-            except Exception as step_error:
+            except InvalidPolicyError as step_error:
                 logger.error(f"❌ Step {step + 1} error: {step_error}")
                 if use_hud_mode:
                     if "program" in locals() and program:
@@ -620,6 +600,7 @@ Continue to step {step + 2}."""
         trajectory_data = store_as(TrajectoryData)
         trajectory_data.production_score = final_score
         trajectory_data.final_score = final_score
+        trajectory_data.current_score = final_score
         trajectory_data.total_steps = len(step_results)
         trajectory_data.steps = step_results
         trajectory_data.scores = production_scores
@@ -655,21 +636,9 @@ Continue to step {step + 2}."""
             f"score after {len(step_results)} steps"
         )
 
-    except Exception as e:
-        error_msg = f"{solver_name} solver error: {str(e)}\n{traceback.format_exc()}"
-        logger.error(error_msg)
-
-        trajectory_data = store_as(TrajectoryData)
-        trajectory_data.error = error_msg
-        trajectory_data.production_score = 0.0
-        trajectory_data.final_score = 0.0
-
-        state.output = ModelOutput(
-            completion=f"Error in {solver_name} trajectory: {error_msg}",
-            model=metadata.get("model", "unknown")
-            if "metadata" in locals()
-            else "unknown",
-        )
+    except Exception:
+        logger.exception("Factorio evaluation failed")
+        raise
 
     finally:
         if run_idx is not None:
@@ -974,7 +943,6 @@ Now begin building your factory step by step."""
             production_scores = []
             step_results = []
             game_ticks = []
-            game_states = []
 
             # For HUD mode
             reasoning_diary: List[str] = []
@@ -1103,13 +1071,7 @@ Now begin building your factory step by step."""
                         reasoning_diary.append(reasoning_text)
 
                     # Extract program
-                    program = parse_response(output)
-
-                    if not program:
-                        raise Exception(
-                            "Could not parse program from model response. "
-                            "Be sure to wrap your code in ``` blocks."
-                        )
+                    program = parse_policy(output)
 
                     logger.info(
                         f"📝 Step {step + 1}: Generated {len(program.code)} char program"
@@ -1117,31 +1079,17 @@ Now begin building your factory step by step."""
 
                     # Execute action
                     action = Action(agent_idx=0, code=program.code)
-                    try:
-                        env_start = time.time()
-                        obs, reward, terminated, truncated, info = gym_env.step(action)
-                        env_time = time.time() - env_start
-                        env_execution_latencies.append(env_time)
+                    env_start = time.time()
+                    obs, reward, terminated, truncated, info = gym_env.step(action)
+                    env_time = time.time() - env_start
+                    env_execution_latencies.append(env_time)
 
-                        game_states.append(info["output_game_state"])
+                    policy_time = info.get("policy_execution_time", 0.0)
+                    if policy_time:
+                        policy_execution_latencies.append(float(policy_time))
 
-                        policy_time = info.get("policy_execution_time", 0.0)
-                        if policy_time:
-                            policy_execution_latencies.append(float(policy_time))
-
-                        step_sleep_duration = Sleep.get_step_sleep_duration()
-                        sleep_durations.append(step_sleep_duration)
-                    except Exception as ee:
-                        logger.warning(f"Environment error: {ee}")
-                        last_program_code = program.code
-                        last_program_output = f"ERROR: {ee}"
-                        last_flow_str = None
-
-                        if not game_states:
-                            raise Exception(f"Environment error: {ee}") from ee
-
-                        gym_env.reset({"game_state": game_states.pop()})
-                        continue
+                    step_sleep_duration = Sleep.get_step_sleep_duration()
+                    sleep_durations.append(step_sleep_duration)
 
                     logger.info(
                         f"🎮 Step {step + 1}: reward={reward}, terminated={terminated}, "
@@ -1209,22 +1157,25 @@ Now begin building your factory step by step."""
                     )
 
                     # Store progress
-                    trajectory_data = store_as(TrajectoryData)
-                    trajectory_data.production_score = production_score
-                    trajectory_data.current_score = production_score
-                    trajectory_data.total_steps = step + 1
-                    trajectory_data.steps = step_results
-                    trajectory_data.scores = production_scores
-                    trajectory_data.ticks = game_ticks
-                    trajectory_data.inference_latencies = inference_latencies
-                    trajectory_data.env_execution_latencies = env_execution_latencies
-                    trajectory_data.policy_execution_latencies = (
-                        policy_execution_latencies
-                    )
-                    trajectory_data.sleep_durations = sleep_durations
-                    trajectory_data.total_step_latencies = total_step_latencies
+                    if should_record_intermediate_score(len(step_results)):
+                        trajectory_data = store_as(TrajectoryData)
+                        trajectory_data.production_score = production_score
+                        trajectory_data.current_score = production_score
+                        trajectory_data.total_steps = step + 1
+                        trajectory_data.steps = step_results
+                        trajectory_data.scores = production_scores
+                        trajectory_data.ticks = game_ticks
+                        trajectory_data.inference_latencies = inference_latencies
+                        trajectory_data.env_execution_latencies = (
+                            env_execution_latencies
+                        )
+                        trajectory_data.policy_execution_latencies = (
+                            policy_execution_latencies
+                        )
+                        trajectory_data.sleep_durations = sleep_durations
+                        trajectory_data.total_step_latencies = total_step_latencies
 
-                    await score(state)
+                        await score(state)
 
                     if terminated or truncated:
                         logger.info(
@@ -1234,7 +1185,7 @@ Now begin building your factory step by step."""
                         state.complete = True
                         break
 
-                except Exception as step_error:
+                except InvalidPolicyError as step_error:
                     logger.error(f"❌ Step {step + 1} error: {step_error}")
                     if "program" in locals() and program:
                         last_program_code = program.code
@@ -1247,6 +1198,7 @@ Now begin building your factory step by step."""
             trajectory_data = store_as(TrajectoryData)
             trajectory_data.production_score = final_score
             trajectory_data.final_score = final_score
+            trajectory_data.current_score = final_score
             trajectory_data.total_steps = len(step_results)
             trajectory_data.steps = step_results
             trajectory_data.scores = production_scores
@@ -1280,23 +1232,9 @@ Now begin building your factory step by step."""
                 f"score after {len(step_results)} steps"
             )
 
-        except Exception as e:
-            error_msg = (
-                f"{solver_name} solver error: {str(e)}\n{traceback.format_exc()}"
-            )
-            logger.error(error_msg)
-
-            trajectory_data = store_as(TrajectoryData)
-            trajectory_data.error = error_msg
-            trajectory_data.production_score = 0.0
-            trajectory_data.final_score = 0.0
-
-            state.output = ModelOutput(
-                completion=f"Error in {solver_name} trajectory: {error_msg}",
-                model=metadata.get("model", "unknown")
-                if "metadata" in locals()
-                else "unknown",
-            )
+        except Exception:
+            logger.exception("Factorio evaluation failed")
+            raise
 
         finally:
             if run_idx is not None:
@@ -1502,7 +1440,6 @@ Now begin building your factory step by step."""
             production_scores = []
             step_results = []
             game_ticks = []
-            game_states = []
 
             # Achievement tracking - unique item types produced
             produced_item_types_set: set = set()
@@ -1593,13 +1530,7 @@ Analyze the current state and write a Python program using the FLE API to expand
                     state.output = output
 
                     # Extract program
-                    program = parse_response(output)
-
-                    if not program:
-                        raise Exception(
-                            "Could not parse program from model response. "
-                            "Be sure to wrap your code in ``` blocks."
-                        )
+                    program = parse_policy(output)
 
                     logger.info(
                         f"📝 Step {step + 1}: Generated {len(program.code)} char program"
@@ -1607,29 +1538,17 @@ Analyze the current state and write a Python program using the FLE API to expand
 
                     # Execute action
                     action = Action(agent_idx=0, code=program.code)
-                    try:
-                        env_start = time.time()
-                        obs, reward, terminated, truncated, info = gym_env.step(action)
-                        env_time = time.time() - env_start
-                        env_execution_latencies.append(env_time)
+                    env_start = time.time()
+                    obs, reward, terminated, truncated, info = gym_env.step(action)
+                    env_time = time.time() - env_start
+                    env_execution_latencies.append(env_time)
 
-                        game_states.append(info["output_game_state"])
+                    policy_time = info.get("policy_execution_time", 0.0)
+                    if policy_time:
+                        policy_execution_latencies.append(float(policy_time))
 
-                        policy_time = info.get("policy_execution_time", 0.0)
-                        if policy_time:
-                            policy_execution_latencies.append(float(policy_time))
-
-                        step_sleep_duration = Sleep.get_step_sleep_duration()
-                        sleep_durations.append(step_sleep_duration)
-                    except Exception as ee:
-                        logger.warning(f"Environment error: {ee}")
-                        state.messages.append(
-                            ChatMessageUser(content=f"Environment error: {ee}")
-                        )
-                        if not game_states:
-                            raise Exception(f"Environment error: {ee}") from ee
-                        gym_env.reset({"game_state": game_states.pop()})
-                        continue
+                    step_sleep_duration = Sleep.get_step_sleep_duration()
+                    sleep_durations.append(step_sleep_duration)
 
                     # Get program output
                     program_output = (
@@ -1759,33 +1678,38 @@ Continue to step {step + 2}."""
                     )
 
                     # Store progress
-                    trajectory_data = store_as(TrajectoryData)
-                    trajectory_data.production_score = production_score
-                    trajectory_data.current_score = production_score
-                    trajectory_data.total_steps = step + 1
-                    trajectory_data.steps = step_results
-                    trajectory_data.scores = production_scores
-                    trajectory_data.ticks = game_ticks
-                    trajectory_data.produced_item_types = list(produced_item_types_set)
-                    trajectory_data.researched_technologies = list(
-                        researched_technologies_set
-                    )
-                    trajectory_data.inference_latencies = inference_latencies
-                    trajectory_data.env_execution_latencies = env_execution_latencies
-                    trajectory_data.policy_execution_latencies = (
-                        policy_execution_latencies
-                    )
-                    trajectory_data.sleep_durations = sleep_durations
-                    trajectory_data.total_step_latencies = total_step_latencies
+                    if should_record_intermediate_score(len(step_results)):
+                        trajectory_data = store_as(TrajectoryData)
+                        trajectory_data.production_score = production_score
+                        trajectory_data.current_score = production_score
+                        trajectory_data.total_steps = step + 1
+                        trajectory_data.steps = step_results
+                        trajectory_data.scores = production_scores
+                        trajectory_data.ticks = game_ticks
+                        trajectory_data.produced_item_types = list(
+                            produced_item_types_set
+                        )
+                        trajectory_data.researched_technologies = list(
+                            researched_technologies_set
+                        )
+                        trajectory_data.inference_latencies = inference_latencies
+                        trajectory_data.env_execution_latencies = (
+                            env_execution_latencies
+                        )
+                        trajectory_data.policy_execution_latencies = (
+                            policy_execution_latencies
+                        )
+                        trajectory_data.sleep_durations = sleep_durations
+                        trajectory_data.total_step_latencies = total_step_latencies
 
-                    await score(state)
+                        await score(state)
 
                     if terminated or truncated:
                         logger.info(f"⚠️ Episode ended at step {step + 1}")
                         state.complete = True
                         break
 
-                except Exception as step_error:
+                except InvalidPolicyError as step_error:
                     logger.error(f"❌ Step {step + 1} error: {step_error}")
                     state.messages.append(
                         ChatMessageUser(
@@ -1799,6 +1723,7 @@ Continue to step {step + 2}."""
             trajectory_data = store_as(TrajectoryData)
             trajectory_data.production_score = final_score
             trajectory_data.final_score = final_score
+            trajectory_data.current_score = final_score
             trajectory_data.total_steps = len(step_results)
             trajectory_data.steps = step_results
             trajectory_data.scores = production_scores
@@ -1834,23 +1759,9 @@ Continue to step {step + 2}."""
                 f"score after {len(step_results)} steps"
             )
 
-        except Exception as e:
-            error_msg = (
-                f"{solver_name} solver error: {str(e)}\n{traceback.format_exc()}"
-            )
-            logger.error(error_msg)
-
-            trajectory_data = store_as(TrajectoryData)
-            trajectory_data.error = error_msg
-            trajectory_data.production_score = 0.0
-            trajectory_data.final_score = 0.0
-
-            state.output = ModelOutput(
-                completion=f"Error in {solver_name} trajectory: {error_msg}",
-                model=metadata.get("model", "unknown")
-                if "metadata" in locals()
-                else "unknown",
-            )
+        except Exception:
+            logger.exception("Factorio evaluation failed")
+            raise
 
         finally:
             if run_idx is not None:
@@ -2067,7 +1978,6 @@ Now begin building your factory step by step."""
             production_scores = []
             step_results = []
             game_ticks = []
-            game_states = []
 
             # Achievement tracking - unique item types produced
             produced_item_types_set: set = set()
@@ -2149,13 +2059,7 @@ Analyze the current state and write a Python program using the FLE API to expand
                     state.output = output
 
                     # Extract program
-                    program = parse_response(output)
-
-                    if not program:
-                        raise Exception(
-                            "Could not parse program from model response. "
-                            "Be sure to wrap your code in ``` blocks."
-                        )
+                    program = parse_policy(output)
 
                     logger.info(
                         f"📝 Step {step + 1}: Generated {len(program.code)} char program"
@@ -2163,29 +2067,17 @@ Analyze the current state and write a Python program using the FLE API to expand
 
                     # Execute action
                     action = Action(agent_idx=0, code=program.code)
-                    try:
-                        env_start = time.time()
-                        obs, reward, terminated, truncated, info = gym_env.step(action)
-                        env_time = time.time() - env_start
-                        env_execution_latencies.append(env_time)
+                    env_start = time.time()
+                    obs, reward, terminated, truncated, info = gym_env.step(action)
+                    env_time = time.time() - env_start
+                    env_execution_latencies.append(env_time)
 
-                        game_states.append(info["output_game_state"])
+                    policy_time = info.get("policy_execution_time", 0.0)
+                    if policy_time:
+                        policy_execution_latencies.append(float(policy_time))
 
-                        policy_time = info.get("policy_execution_time", 0.0)
-                        if policy_time:
-                            policy_execution_latencies.append(float(policy_time))
-
-                        step_sleep_duration = Sleep.get_step_sleep_duration()
-                        sleep_durations.append(step_sleep_duration)
-                    except Exception as ee:
-                        logger.warning(f"Environment error: {ee}")
-                        state.messages.append(
-                            ChatMessageUser(content=f"Environment error: {ee}")
-                        )
-                        if not game_states:
-                            raise Exception(f"Environment error: {ee}") from ee
-                        gym_env.reset({"game_state": game_states.pop()})
-                        continue
+                    step_sleep_duration = Sleep.get_step_sleep_duration()
+                    sleep_durations.append(step_sleep_duration)
 
                     # Get program output
                     program_output = (
@@ -2315,33 +2207,38 @@ Continue to step {step + 2}."""
                     )
 
                     # Store progress
-                    trajectory_data = store_as(TrajectoryData)
-                    trajectory_data.production_score = production_score
-                    trajectory_data.current_score = production_score
-                    trajectory_data.total_steps = step + 1
-                    trajectory_data.steps = step_results
-                    trajectory_data.scores = production_scores
-                    trajectory_data.ticks = game_ticks
-                    trajectory_data.produced_item_types = list(produced_item_types_set)
-                    trajectory_data.researched_technologies = list(
-                        researched_technologies_set
-                    )
-                    trajectory_data.inference_latencies = inference_latencies
-                    trajectory_data.env_execution_latencies = env_execution_latencies
-                    trajectory_data.policy_execution_latencies = (
-                        policy_execution_latencies
-                    )
-                    trajectory_data.sleep_durations = sleep_durations
-                    trajectory_data.total_step_latencies = total_step_latencies
+                    if should_record_intermediate_score(len(step_results)):
+                        trajectory_data = store_as(TrajectoryData)
+                        trajectory_data.production_score = production_score
+                        trajectory_data.current_score = production_score
+                        trajectory_data.total_steps = step + 1
+                        trajectory_data.steps = step_results
+                        trajectory_data.scores = production_scores
+                        trajectory_data.ticks = game_ticks
+                        trajectory_data.produced_item_types = list(
+                            produced_item_types_set
+                        )
+                        trajectory_data.researched_technologies = list(
+                            researched_technologies_set
+                        )
+                        trajectory_data.inference_latencies = inference_latencies
+                        trajectory_data.env_execution_latencies = (
+                            env_execution_latencies
+                        )
+                        trajectory_data.policy_execution_latencies = (
+                            policy_execution_latencies
+                        )
+                        trajectory_data.sleep_durations = sleep_durations
+                        trajectory_data.total_step_latencies = total_step_latencies
 
-                    await score(state)
+                        await score(state)
 
                     if terminated or truncated:
                         logger.info(f"⚠️ Episode ended at step {step + 1}")
                         state.complete = True
                         break
 
-                except Exception as step_error:
+                except InvalidPolicyError as step_error:
                     logger.error(f"❌ Step {step + 1} error: {step_error}")
                     state.messages.append(
                         ChatMessageUser(
@@ -2355,6 +2252,7 @@ Continue to step {step + 2}."""
             trajectory_data = store_as(TrajectoryData)
             trajectory_data.production_score = final_score
             trajectory_data.final_score = final_score
+            trajectory_data.current_score = final_score
             trajectory_data.total_steps = len(step_results)
             trajectory_data.steps = step_results
             trajectory_data.scores = production_scores
@@ -2390,23 +2288,9 @@ Continue to step {step + 2}."""
                 f"score after {len(step_results)} steps"
             )
 
-        except Exception as e:
-            error_msg = (
-                f"{solver_name} solver error: {str(e)}\n{traceback.format_exc()}"
-            )
-            logger.error(error_msg)
-
-            trajectory_data = store_as(TrajectoryData)
-            trajectory_data.error = error_msg
-            trajectory_data.production_score = 0.0
-            trajectory_data.final_score = 0.0
-
-            state.output = ModelOutput(
-                completion=f"Error in {solver_name} trajectory: {error_msg}",
-                model=metadata.get("model", "unknown")
-                if "metadata" in locals()
-                else "unknown",
-            )
+        except Exception:
+            logger.exception("Factorio evaluation failed")
+            raise
 
         finally:
             if run_idx is not None:
@@ -2575,7 +2459,6 @@ def factorio_condensed_prompt_latest_image_solver():
             production_scores = []
             step_results = []
             game_ticks = []
-            game_states = []
 
             # Achievement tracking - unique item types produced
             produced_item_types_set: set = set()
@@ -2653,13 +2536,7 @@ Analyze the current state and write a Python program using the FLE API to expand
                     state.output = output
 
                     # Extract program
-                    program = parse_response(output)
-
-                    if not program:
-                        raise Exception(
-                            "Could not parse program from model response. "
-                            "Be sure to wrap your code in ``` blocks."
-                        )
+                    program = parse_policy(output)
 
                     logger.info(
                         f"📝 Step {step + 1}: Generated {len(program.code)} char program"
@@ -2667,29 +2544,17 @@ Analyze the current state and write a Python program using the FLE API to expand
 
                     # Execute action
                     action = Action(agent_idx=0, code=program.code)
-                    try:
-                        env_start = time.time()
-                        obs, reward, terminated, truncated, info = gym_env.step(action)
-                        env_time = time.time() - env_start
-                        env_execution_latencies.append(env_time)
+                    env_start = time.time()
+                    obs, reward, terminated, truncated, info = gym_env.step(action)
+                    env_time = time.time() - env_start
+                    env_execution_latencies.append(env_time)
 
-                        game_states.append(info["output_game_state"])
+                    policy_time = info.get("policy_execution_time", 0.0)
+                    if policy_time:
+                        policy_execution_latencies.append(float(policy_time))
 
-                        policy_time = info.get("policy_execution_time", 0.0)
-                        if policy_time:
-                            policy_execution_latencies.append(float(policy_time))
-
-                        step_sleep_duration = Sleep.get_step_sleep_duration()
-                        sleep_durations.append(step_sleep_duration)
-                    except Exception as ee:
-                        logger.warning(f"Environment error: {ee}")
-                        state.messages.append(
-                            ChatMessageUser(content=f"Environment error: {ee}")
-                        )
-                        if not game_states:
-                            raise Exception(f"Environment error: {ee}") from ee
-                        gym_env.reset({"game_state": game_states.pop()})
-                        continue
+                    step_sleep_duration = Sleep.get_step_sleep_duration()
+                    sleep_durations.append(step_sleep_duration)
 
                     # Get program output
                     program_output = (
@@ -2820,33 +2685,38 @@ Continue to step {step + 2}."""
                     )
 
                     # Store progress
-                    trajectory_data = store_as(TrajectoryData)
-                    trajectory_data.production_score = production_score
-                    trajectory_data.current_score = production_score
-                    trajectory_data.total_steps = step + 1
-                    trajectory_data.steps = step_results
-                    trajectory_data.scores = production_scores
-                    trajectory_data.ticks = game_ticks
-                    trajectory_data.produced_item_types = list(produced_item_types_set)
-                    trajectory_data.researched_technologies = list(
-                        researched_technologies_set
-                    )
-                    trajectory_data.inference_latencies = inference_latencies
-                    trajectory_data.env_execution_latencies = env_execution_latencies
-                    trajectory_data.policy_execution_latencies = (
-                        policy_execution_latencies
-                    )
-                    trajectory_data.sleep_durations = sleep_durations
-                    trajectory_data.total_step_latencies = total_step_latencies
+                    if should_record_intermediate_score(len(step_results)):
+                        trajectory_data = store_as(TrajectoryData)
+                        trajectory_data.production_score = production_score
+                        trajectory_data.current_score = production_score
+                        trajectory_data.total_steps = step + 1
+                        trajectory_data.steps = step_results
+                        trajectory_data.scores = production_scores
+                        trajectory_data.ticks = game_ticks
+                        trajectory_data.produced_item_types = list(
+                            produced_item_types_set
+                        )
+                        trajectory_data.researched_technologies = list(
+                            researched_technologies_set
+                        )
+                        trajectory_data.inference_latencies = inference_latencies
+                        trajectory_data.env_execution_latencies = (
+                            env_execution_latencies
+                        )
+                        trajectory_data.policy_execution_latencies = (
+                            policy_execution_latencies
+                        )
+                        trajectory_data.sleep_durations = sleep_durations
+                        trajectory_data.total_step_latencies = total_step_latencies
 
-                    await score(state)
+                        await score(state)
 
                     if terminated or truncated:
                         logger.info(f"⚠️ Episode ended at step {step + 1}")
                         state.complete = True
                         break
 
-                except Exception as step_error:
+                except InvalidPolicyError as step_error:
                     logger.error(f"❌ Step {step + 1} error: {step_error}")
                     state.messages.append(
                         ChatMessageUser(
@@ -2860,6 +2730,7 @@ Continue to step {step + 2}."""
             trajectory_data = store_as(TrajectoryData)
             trajectory_data.production_score = final_score
             trajectory_data.final_score = final_score
+            trajectory_data.current_score = final_score
             trajectory_data.total_steps = len(step_results)
             trajectory_data.steps = step_results
             trajectory_data.scores = production_scores
@@ -2895,23 +2766,9 @@ Continue to step {step + 2}."""
                 f"score after {len(step_results)} steps"
             )
 
-        except Exception as e:
-            error_msg = (
-                f"{solver_name} solver error: {str(e)}\n{traceback.format_exc()}"
-            )
-            logger.error(error_msg)
-
-            trajectory_data = store_as(TrajectoryData)
-            trajectory_data.error = error_msg
-            trajectory_data.production_score = 0.0
-            trajectory_data.final_score = 0.0
-
-            state.output = ModelOutput(
-                completion=f"Error in {solver_name} trajectory: {error_msg}",
-                model=metadata.get("model", "unknown")
-                if "metadata" in locals()
-                else "unknown",
-            )
+        except Exception:
+            logger.exception("Factorio evaluation failed")
+            raise
 
         finally:
             if run_idx is not None:
@@ -3025,7 +2882,6 @@ def factorio_condensed_prompt_solver():
             production_scores = []
             step_results = []
             game_ticks = []
-            game_states = []
 
             # Achievement tracking - unique item types produced
             produced_item_types_set: set = set()
@@ -3103,13 +2959,7 @@ Analyze the current state and write a Python program using the FLE API to expand
                     state.output = output
 
                     # Extract program
-                    program = parse_response(output)
-
-                    if not program:
-                        raise Exception(
-                            "Could not parse program from model response. "
-                            "Be sure to wrap your code in ``` blocks."
-                        )
+                    program = parse_policy(output)
 
                     logger.info(
                         f"📝 Step {step + 1}: Generated {len(program.code)} char program"
@@ -3117,29 +2967,17 @@ Analyze the current state and write a Python program using the FLE API to expand
 
                     # Execute action
                     action = Action(agent_idx=0, code=program.code)
-                    try:
-                        env_start = time.time()
-                        obs, reward, terminated, truncated, info = gym_env.step(action)
-                        env_time = time.time() - env_start
-                        env_execution_latencies.append(env_time)
+                    env_start = time.time()
+                    obs, reward, terminated, truncated, info = gym_env.step(action)
+                    env_time = time.time() - env_start
+                    env_execution_latencies.append(env_time)
 
-                        game_states.append(info["output_game_state"])
+                    policy_time = info.get("policy_execution_time", 0.0)
+                    if policy_time:
+                        policy_execution_latencies.append(float(policy_time))
 
-                        policy_time = info.get("policy_execution_time", 0.0)
-                        if policy_time:
-                            policy_execution_latencies.append(float(policy_time))
-
-                        step_sleep_duration = Sleep.get_step_sleep_duration()
-                        sleep_durations.append(step_sleep_duration)
-                    except Exception as ee:
-                        logger.warning(f"Environment error: {ee}")
-                        state.messages.append(
-                            ChatMessageUser(content=f"Environment error: {ee}")
-                        )
-                        if not game_states:
-                            raise Exception(f"Environment error: {ee}") from ee
-                        gym_env.reset({"game_state": game_states.pop()})
-                        continue
+                    step_sleep_duration = Sleep.get_step_sleep_duration()
+                    sleep_durations.append(step_sleep_duration)
 
                     # Get program output
                     program_output = (
@@ -3269,33 +3107,38 @@ Continue to step {step + 2}."""
                     )
 
                     # Store progress
-                    trajectory_data = store_as(TrajectoryData)
-                    trajectory_data.production_score = production_score
-                    trajectory_data.current_score = production_score
-                    trajectory_data.total_steps = step + 1
-                    trajectory_data.steps = step_results
-                    trajectory_data.scores = production_scores
-                    trajectory_data.ticks = game_ticks
-                    trajectory_data.produced_item_types = list(produced_item_types_set)
-                    trajectory_data.researched_technologies = list(
-                        researched_technologies_set
-                    )
-                    trajectory_data.inference_latencies = inference_latencies
-                    trajectory_data.env_execution_latencies = env_execution_latencies
-                    trajectory_data.policy_execution_latencies = (
-                        policy_execution_latencies
-                    )
-                    trajectory_data.sleep_durations = sleep_durations
-                    trajectory_data.total_step_latencies = total_step_latencies
+                    if should_record_intermediate_score(len(step_results)):
+                        trajectory_data = store_as(TrajectoryData)
+                        trajectory_data.production_score = production_score
+                        trajectory_data.current_score = production_score
+                        trajectory_data.total_steps = step + 1
+                        trajectory_data.steps = step_results
+                        trajectory_data.scores = production_scores
+                        trajectory_data.ticks = game_ticks
+                        trajectory_data.produced_item_types = list(
+                            produced_item_types_set
+                        )
+                        trajectory_data.researched_technologies = list(
+                            researched_technologies_set
+                        )
+                        trajectory_data.inference_latencies = inference_latencies
+                        trajectory_data.env_execution_latencies = (
+                            env_execution_latencies
+                        )
+                        trajectory_data.policy_execution_latencies = (
+                            policy_execution_latencies
+                        )
+                        trajectory_data.sleep_durations = sleep_durations
+                        trajectory_data.total_step_latencies = total_step_latencies
 
-                    await score(state)
+                        await score(state)
 
                     if terminated or truncated:
                         logger.info(f"⚠️ Episode ended at step {step + 1}")
                         state.complete = True
                         break
 
-                except Exception as step_error:
+                except InvalidPolicyError as step_error:
                     logger.error(f"❌ Step {step + 1} error: {step_error}")
                     state.messages.append(
                         ChatMessageUser(
@@ -3309,6 +3152,7 @@ Continue to step {step + 2}."""
             trajectory_data = store_as(TrajectoryData)
             trajectory_data.production_score = final_score
             trajectory_data.final_score = final_score
+            trajectory_data.current_score = final_score
             trajectory_data.total_steps = len(step_results)
             trajectory_data.steps = step_results
             trajectory_data.scores = production_scores
@@ -3344,23 +3188,9 @@ Continue to step {step + 2}."""
                 f"score after {len(step_results)} steps"
             )
 
-        except Exception as e:
-            error_msg = (
-                f"{solver_name} solver error: {str(e)}\n{traceback.format_exc()}"
-            )
-            logger.error(error_msg)
-
-            trajectory_data = store_as(TrajectoryData)
-            trajectory_data.error = error_msg
-            trajectory_data.production_score = 0.0
-            trajectory_data.final_score = 0.0
-
-            state.output = ModelOutput(
-                completion=f"Error in {solver_name} trajectory: {error_msg}",
-                model=metadata.get("model", "unknown")
-                if "metadata" in locals()
-                else "unknown",
-            )
+        except Exception:
+            logger.exception("Factorio evaluation failed")
+            raise
 
         finally:
             if run_idx is not None:

@@ -1,4 +1,3 @@
-from mcp.server.fastmcp import Image
 from mcp.types import ImageContent
 
 from fle.env.entities import Position
@@ -29,7 +28,7 @@ async def render(center_x: float = 0, center_y: float = 0) -> ImageContent:
             raise Exception(
                 "Failed to render: Game state not properly initialized or player entity invalid"
             )
-        return Image(data=img._repr_png_(), format="png").to_image_content()
+        return ImageContent(type="image", data=img.to_base64(), mimeType="image/png")
     except Exception as e:
         raise Exception(f"Error rendering: {str(e)}")
 
@@ -113,18 +112,4 @@ async def reconnect() -> str:
     """
     Reconnect with the Factorio server
     """
-    if not state.active_server:
-        return await initialize_session(None)
-
-    server_id = state.active_server.tcp_port
-    if server_id in state.available_servers:
-        server = state.available_servers[server_id]
-        vcs = state.get_vcs()
-        commits = len(vcs.undo_stack) if vcs else 0
-
-        return (
-            f"Connected to Factorio server: {server.name} ({server.address}:{server.tcp_port})\n"
-            f"Commit history: {commits} commits"
-        )
-    else:
-        return "Connected to Factorio server"
+    return await initialize_session(None)

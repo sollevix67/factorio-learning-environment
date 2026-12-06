@@ -4,8 +4,12 @@ on:
     paths:
       - 'fle/env/**'
       - 'fle/cluster/**'
+      - 'fle/eval/inspect/**'
+      - 'fle/run.py'
       - 'tests/actions/**'
       - 'tests/connect/**'
+      - 'tests/unit/**'
+      - 'pyproject.toml'
       - '.github/workflows/factorio-test.yml'
   workflow_dispatch:
 
@@ -18,7 +22,7 @@ jobs:
       - name: Set up uv and Python
         uses: astral-sh/setup-uv@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
           enable-cache: true
           cache-dependency-glob: "**/pyproject.toml"
 
@@ -34,7 +38,10 @@ jobs:
 
       - name: Install Python dependencies
         run: |
-          uv sync --dev
+          uv sync --dev --extra mcp
+
+      - name: Run unit tests
+        run: uv run pytest -q tests/unit
 
       - name: Start 4 Factorio servers
         run: |

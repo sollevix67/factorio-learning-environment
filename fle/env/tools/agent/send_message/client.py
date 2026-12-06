@@ -4,7 +4,7 @@ from fle.env.tools import Tool
 from fle.env.tools.admin.render_message.client import RenderMessage
 import logging
 import uuid
-from a2a.types import Message, Part
+from fle.env.protocols.a2a.models import Message, Part
 
 
 class SendMessage(Tool):

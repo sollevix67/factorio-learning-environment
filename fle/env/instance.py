@@ -2,10 +2,12 @@ import atexit
 import datetime
 import enum
 import os
-import signal
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+import socket
+import sys
 import threading
 import time
+from concurrent.futures import Future, wait
+from contextlib import suppress
 from pathlib import Path
 from timeit import default_timer as timer
 from typing import Dict
@@ -34,6 +36,52 @@ NONE = "nil"
 
 global var
 var = {}
+
+
+class EvaluationTimeout(TimeoutError):
+    """The action expired and the current Factorio instance must be discarded."""
+
+
+class _ActionDeadlineReached(BaseException):
+    """Interrupt the interpreter without turning the deadline into agent output."""
+
+
+class _EvaluationRCONClient(RCONClient):
+    action_deadline: float | None = None
+    expired = False
+
+    def ensure_usable(self):
+        if self.expired:
+            raise EvaluationTimeout(
+                "Factorio instance expired during a previous action"
+            )
+
+    def connect(self):
+        self.ensure_usable()
+        return super().connect()
+
+    def send_commands(self, commands):
+        self.ensure_usable()
+        return super().send_commands(commands)
+
+    def send_packet(self, packet_id, packet_type, packet_body):
+        self.ensure_usable()
+        if (
+            self.action_deadline is not None
+            and time.monotonic() >= self.action_deadline
+        ):
+            raise _ActionDeadlineReached()
+        return super().send_packet(packet_id, packet_type, packet_body)
+
+    def expire(self):
+        self.expired = True
+        connection = self.rcon_socket
+        self.rcon_socket = None
+        if connection is not None:
+            # Wake a worker blocked in recv and prevent later writes.
+            with suppress(OSError):
+                connection.shutdown(socket.SHUT_RDWR)
+            connection.close()
 
 
 class GameControl:
@@ -196,6 +244,7 @@ class FactorioInstance:
         num_agents=1,
         reset_speed=10,
         reset_paused=False,
+        reset_on_init: bool = True,
         **kwargs,
     ):
         self.id = str(uuid.uuid4())[:8]
@@ -217,7 +266,8 @@ class FactorioInstance:
         self.game_control = GameControl(
             self.rcon_client, render_message_tool, reset_speed, reset_paused
         )
-        self.game_control.reset_to_defaults()
+        if reset_on_init:
+            self.game_control.reset_to_defaults()
 
         self.lua_script_manager = LuaScriptManager(self.rcon_client, cache_scripts)
         self.script_dict = {
@@ -241,7 +291,9 @@ class FactorioInstance:
             inventory = {}
         self.initial_inventory = inventory
         self.all_technologies_researched = all_technologies_researched
-        self.initialise(fast, all_technologies_researched, clear_entities)
+        self.initialise(
+            fast, all_technologies_researched, clear_entities, reset_on_init
+        )
         self.initial_score = 0
         try:
             self.first_namespace.score()
@@ -257,7 +309,9 @@ class FactorioInstance:
             self.lua_script_manager.setup_tools(self)
             for ns in self.namespaces:
                 ns._freeze_protected_names()
-            self.initialise(fast, all_technologies_researched, clear_entities)
+            self.initialise(
+                fast, all_technologies_researched, clear_entities, reset_on_init
+            )
 
         self.initial_score, _ = self.first_namespace.score()
         # Register the cleanup method to be called on exit (only once per process)
@@ -265,7 +319,7 @@ class FactorioInstance:
             atexit.register(self.cleanup)
             FactorioInstance._cleanup_registered = True
 
-        self._executor = ThreadPoolExecutor(max_workers=2)
+        self._evaluation_lock = threading.Lock()
 
     @property
     def namespace(self):
@@ -337,8 +391,9 @@ class FactorioInstance:
                 self.namespaces[i].load_messages(game_state.agent_messages[i])
 
             # Load variables / functions from game state
-            for i in range(self.num_agents):
-                self.namespaces[i].load(game_state.namespaces[i])
+            for namespace, contents in zip(self.namespaces, game_state.namespaces):
+                if contents:
+                    namespace.load(contents)
 
         # Always restore to predictable state
         self.game_control.reset_to_defaults()
@@ -393,13 +448,11 @@ class FactorioInstance:
     @staticmethod
     def connect_to_server(address, tcp_port):
         try:
-            rcon_client = RCONClient(
-                address, tcp_port, RCON_PASSWORD
-            )  #'quai2eeha3Lae7v')
+            rcon_client = _EvaluationRCONClient(address, tcp_port, RCON_PASSWORD)
             address = address
         except ConnectionError as e:
             print(e)
-            rcon_client = RCONClient("localhost", tcp_port, RCON_PASSWORD)
+            rcon_client = _EvaluationRCONClient("localhost", tcp_port, RCON_PASSWORD)
             address = "localhost"
 
         try:
@@ -418,45 +471,61 @@ class FactorioInstance:
         print(f"Connected to {address} client at tcp/{tcp_port}.")
         return rcon_client, address
 
-    def __eval_with_error(self, expr, agent_idx=0, timeout=60):
-        """Evaluate an expression with a timeout, and return the result without error handling"""
-
-        def handler(signum, frame):
-            raise TimeoutError()
-
-        signal.signal(signal.SIGALRM, handler)
-        signal.alarm(timeout)
-
-        try:
-            return self.namespaces[agent_idx].eval_with_timeout(expr)
-        finally:
-            signal.alarm(0)
-
     def eval_with_error(self, expr, agent_idx=0, timeout=60):
-        """Evaluate an expression with a timeout, and return the result without error handling"""
+        """Evaluate an expression and retire an instance once an action times out."""
+        with self._evaluation_lock:
+            self.rcon_client.ensure_usable()
+            namespace = self.namespaces[agent_idx]
+            deadline = None if timeout is None else time.monotonic() + timeout
+            future = Future()
 
-        # Submit the evaluation to the thread pool
-        future = self._executor.submit(
-            self.namespaces[agent_idx].eval_with_timeout, expr
-        )
+            def check_deadline(frame, event, arg):
+                if time.monotonic() >= deadline:
+                    raise _ActionDeadlineReached()
+                return check_deadline
 
-        try:
-            # Wait for the result with timeout
-            return future.result(timeout=timeout)
-        except FutureTimeoutError:
-            # Cancel the future if it's still running
-            future.cancel()
-            raise TimeoutError()
-        except Exception:
-            # Re-raise any other exceptions
-            raise
+            def evaluate():
+                try:
+                    if deadline is not None:
+                        sys.settrace(check_deadline)
+                    try:
+                        result = namespace.eval_with_timeout(expr)
+                    finally:
+                        sys.settrace(None)
+                except BaseException as error:
+                    future.set_exception(error)
+                else:
+                    future.set_result(result)
 
-    def eval(self, expr, agent_idx=0, timeout=60):
+            self.rcon_client.action_deadline = deadline
+            worker = threading.Thread(
+                target=evaluate, name="factorio-action", daemon=True
+            )
+            try:
+                worker.start()
+                remaining = (
+                    None if deadline is None else max(0, deadline - time.monotonic())
+                )
+                done, _ = wait([future], timeout=remaining)
+                if done:
+                    try:
+                        return future.result()
+                    except _ActionDeadlineReached:
+                        pass
+
+                self.rcon_client.expire()
+                raise EvaluationTimeout(f"Evaluation timed out after {timeout}s")
+            finally:
+                self.rcon_client.action_deadline = None
+
+    def eval(self, expr, agent_idx=0, timeout=60, *, raise_timeout=False):
         "Evaluate several lines of input, returning the result of the last line with a timeout"
         ctime = time.time()
         try:
             response = self.eval_with_error(expr, agent_idx, timeout)
-        except TimeoutError:
+        except EvaluationTimeout:
+            if raise_timeout:
+                raise
             # Capture partial output from namespace.logging_results
             partial_output = self._extract_partial_output(agent_idx)
             timeout_msg = f"Error: Evaluation timed out after {timeout}s"
@@ -466,7 +535,7 @@ class FactorioInstance:
                 )
             response = (-1, "", timeout_msg)
         except Exception as e:
-            message = e.args[0].replace("\\n", "")
+            message = str(e).replace("\\n", "")
             response = (-1, "", f"{message}".strip())
         ntime = time.time()
         duration = ntime - ctime
@@ -509,10 +578,16 @@ class FactorioInstance:
             return ""
 
     def initialise(
-        self, fast=True, all_technologies_researched=True, clear_entities=True
+        self,
+        fast=True,
+        all_technologies_researched=True,
+        clear_entities=True,
+        reset_on_init: bool = True,
     ):
         self.rcon_client.send_command(f"/sc storage.fast = {str(fast).lower()}")
-        self.first_namespace._create_agent_characters(self.num_agents)
+        self.first_namespace._create_agent_characters(
+            self.num_agents, preserve_existing=not reset_on_init
+        )
 
         init_scripts = [
             "lualib_util",
@@ -525,6 +600,9 @@ class FactorioInstance:
         ]
         for script_name in init_scripts:
             self.lua_script_manager.load_init_into_game(script_name)
+
+        if not reset_on_init:
+            return
 
         if self.peaceful:
             self.rcon_client.send_command("/sc storage.utils.remove_enemies()")
@@ -635,19 +713,3 @@ class FactorioInstance:
 
         self.post_tool_hooks = {}
         self.pre_tool_hooks = {}
-
-        # Join all non-daemon threads
-        for thread in threading.enumerate():
-            if (
-                thread != threading.current_thread()
-                and thread.is_alive()
-                and not thread.daemon
-            ):
-                try:
-                    thread.join(timeout=5)  # Wait up to 5 seconds for each thread
-                except Exception as e:
-                    print(f"Error joining thread {thread.name}: {e}")
-
-        # Shutdown the executor
-        if hasattr(self, "_executor"):
-            self._executor.shutdown(wait=True, cancel_futures=True)

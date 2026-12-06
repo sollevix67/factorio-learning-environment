@@ -2,7 +2,7 @@ import json
 import pickle
 import time
 from dataclasses import asdict, dataclass, field
-from enum import Enum
+from types import BuiltinFunctionType
 from typing import Any, Dict, List, Optional
 
 from fle.commons.models.research_state import ResearchState
@@ -58,7 +58,7 @@ class GameState:
     def from_instance(cls, instance) -> "GameState":
         """Capture current game state from Factorio instances"""
         entities = instance.first_namespace._save_entity_state(
-            compress=True, encode=True
+            distance=None, compress=True, encode=True
         )
 
         # Get research state
@@ -93,46 +93,17 @@ class GameState:
 
     @classmethod
     def parse_raw(cls, json_str: str) -> "GameState":
-        data = json.loads(json_str)
-        namespaces = []
-        if "namespaces" in data:
-            namespaces = [
-                bytes.fromhex(ns) if ns else bytes() for ns in data["namespaces"]
-            ]
-
-        # Parse research state if present
-        research = None
-        if "research" in data:
-            research = ResearchState(
-                technologies={
-                    name: TechnologyState(**tech)
-                    for name, tech in data["research"]["technologies"].items()
-                },
-                current_research=data["research"]["current_research"],
-                research_progress=data["research"]["research_progress"],
-                research_queue=data["research"]["research_queue"],
-                progress=(
-                    data["research"]["progress"]
-                    if "progress" in data["research"]
-                    else {}
-                ),
-            )
-
-        return cls(
-            entities=data["entities"],
-            inventories=data["inventories"],
-            timestamp=data["timestamp"] if "timestamp" in data else time.time(),
-            namespaces=namespaces,
-            research=research,
-            agent_messages=cls.parse_agent_messages(data),
-        )
+        return cls.parse(json.loads(json_str))
 
     @classmethod
     def parse(cls, data) -> "GameState":
         if "namespace" in data:
-            data["namespaces"] = [data["namespace"]]
-            data["inventories"] = [data["inventory"]]
-            data["agent_messages"] = []
+            data = dict(
+                data,
+                namespaces=[data["namespace"]],
+                inventories=[data["inventory"]],
+                agent_messages=[],
+            )
 
         namespaces = []
         if "namespaces" in data:
@@ -142,7 +113,7 @@ class GameState:
 
         # Parse research state if present
         research = None
-        if "research" in data:
+        if data.get("research") is not None:
             research = ResearchState(
                 technologies={
                     name: TechnologyState(**tech)
@@ -240,17 +211,9 @@ class GameState:
                 if i < len(self.agent_messages):
                     instance.namespaces[i].load_messages(self.agent_messages[i])
 
-        # Merge pickled namespace with existing persistent_vars for each player
-        if self.namespaces:
-            for namespace in instance.namespaces:
-                if namespace:
-                    restored_vars = pickle.loads(namespace)
-                if (
-                    not hasattr(instance, "persistent_vars")
-                    or instance.persistent_vars is None
-                ):
-                    instance.persistent_vars = {}
-                instance.persistent_vars.update(restored_vars)
+        for namespace, contents in zip(instance.namespaces, self.namespaces):
+            if contents:
+                namespace.load(contents)
 
 
 def filter_serializable_vars(vars_dict: Dict[str, Any]) -> Dict[str, Any]:
@@ -260,29 +223,10 @@ def filter_serializable_vars(vars_dict: Dict[str, Any]) -> Dict[str, Any]:
 
 def is_serializable(obj: Any) -> bool:
     """Test if an object can be serialized with pickle"""
+    if isinstance(obj, (type, BuiltinFunctionType)):
+        return False
     try:
-        if obj == True or obj == False:  # noqa
-            return True
-
-        # Skip type objects
-        if isinstance(obj, type):
-            return False
-
-        # Skip builtin types
-        if obj.__module__ == "builtins":
-            return False
-
-        if isinstance(obj, Enum):
-            return True
-
-        if isinstance(obj, (list, dict)):
-            return all(is_serializable(item) for item in obj)
-
-        # Common built-in types that are always serializable
-        if isinstance(obj, (int, float, str, bool, list, dict, tuple, set)):
-            return True
-
         pickle.dumps(obj)
         return True
-    except (pickle.PicklingError, TypeError, AttributeError):
+    except (pickle.PicklingError, TypeError, AttributeError, RecursionError):
         return False

@@ -9,6 +9,8 @@ import os
 from dataclasses import dataclass
 from typing import Optional, List, Tuple
 
+from fle.commons.cluster_ips import get_local_container_ips
+
 logger = logging.getLogger(__name__)
 
 
@@ -37,7 +39,7 @@ class SimpleServerPool:
     def __init__(self, max_servers: int = 8, start_idx: int = 0, end_idx: int = None):
         self.start_idx = start_idx
         self.end_idx = end_idx if end_idx is not None else max_servers
-        self.max_servers = self.end_idx - self.start_idx
+        self.max_servers = 0
         self.available_indices: asyncio.Queue = asyncio.Queue()
         self.allocated_indices: set = set()
         self._initialized = False
@@ -77,15 +79,34 @@ class SimpleServerPool:
         if self._initialized:
             return
 
-        # Load API keys
-        self._load_api_keys()
+        if not 0 <= self.start_idx < self.end_idx:
+            raise ValueError("Require 0 <= FLE_SERVER_START < FLE_SERVER_END")
 
-        # Populate queue with available run_idx values in the configured range
-        for i in range(self.start_idx, self.end_idx):
-            await self.available_indices.put(i)
+        address = os.getenv("FACTORIO_SERVER_ADDRESS")
+        port = os.getenv("FACTORIO_SERVER_PORT")
+        if address or port:
+            if not address or not port:
+                raise ValueError(
+                    "Set both FACTORIO_SERVER_ADDRESS and FACTORIO_SERVER_PORT"
+                )
+            indices = range(self.start_idx, self.start_idx + 1)
+        else:
+            _, _, tcp_ports = get_local_container_ips()
+            offset = int(os.getenv("PORT_OFFSET", "0"))
+            indices = range(
+                max(self.start_idx, -offset),
+                min(self.end_idx, len(tcp_ports) - offset),
+            )
+        if not indices:
+            raise RuntimeError("No Factorio servers available in the configured range")
+
+        self._load_api_keys()
+        for idx in indices:
+            self.available_indices.put_nowait(idx)
+        self.max_servers = len(indices)
 
         logger.info(
-            f"Initialized SimpleServerPool with servers {self.start_idx}-{self.end_idx - 1} "
+            f"Initialized SimpleServerPool with servers {indices.start}-{indices.stop - 1} "
             f"({self.max_servers} total) and {len(self._api_keys)} API keys"
         )
         self._initialized = True
@@ -111,12 +132,6 @@ class SimpleServerPool:
         """
         await self.initialize()
 
-        if self.available_indices.empty():
-            raise RuntimeError(
-                f"All {self.max_servers} servers are in use. "
-                f"Consider reducing --max-connections or starting more containers with 'fle cluster start -n N'"
-            )
-
         run_idx = await self.available_indices.get()
         self.allocated_indices.add(run_idx)
 
@@ -134,16 +149,7 @@ class SimpleServerPool:
         Returns:
             ServerAllocation with run_idx and assigned API key
         """
-        await self.initialize()
-
-        if self.available_indices.empty():
-            raise RuntimeError(
-                f"All {self.max_servers} servers are in use. "
-                f"Consider reducing --max-connections or starting more containers with 'fle cluster start -n N'"
-            )
-
-        run_idx = await self.available_indices.get()
-        self.allocated_indices.add(run_idx)
+        run_idx = await self.get_run_idx()
 
         # Get next API key
         api_key, key_index = await self._get_next_api_key()
@@ -164,15 +170,10 @@ class SimpleServerPool:
 
     async def release_run_idx(self, run_idx: int):
         """Return run_idx to the pool"""
-        try:
-            if run_idx in self.allocated_indices:
-                self.allocated_indices.remove(run_idx)
-
-            await self.available_indices.put(run_idx)
+        if run_idx in self.allocated_indices:
+            self.allocated_indices.remove(run_idx)
+            self.available_indices.put_nowait(run_idx)
             logger.info(f"Released run_idx {run_idx} back to pool")
-
-        except Exception as e:
-            logger.error(f"Error releasing run_idx {run_idx}: {e}")
 
     def get_allocated_count(self) -> int:
         """Get number of currently allocated servers"""
@@ -213,8 +214,9 @@ async def get_simple_server_pool(max_servers: int = 32) -> SimpleServerPool:
         start_idx = int(os.getenv("FLE_SERVER_START", "0"))
         end_idx = int(os.getenv("FLE_SERVER_END", str(max_servers)))
 
-        _simple_server_pool = SimpleServerPool(
+        pool = SimpleServerPool(
             max_servers=max_servers, start_idx=start_idx, end_idx=end_idx
         )
-        await _simple_server_pool.initialize()
+        await pool.initialize()
+        _simple_server_pool = pool
     return _simple_server_pool

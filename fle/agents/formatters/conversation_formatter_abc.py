@@ -151,7 +151,7 @@ class ConversationFormatter(ABC):
 
     @abstractmethod
     def format_conversation(
-        self, conversation: Conversation, namespace: FactorioNamespace
+        self, conversation: Conversation, namespace: FactorioNamespace | None = None
     ) -> List[Message]:
         """
         Format a conversation according to the specific strategy.
@@ -176,7 +176,7 @@ class ConversationFormatter(ABC):
 
 class DefaultFormatter(ConversationFormatter):
     def format_conversation(
-        self, conversation: Conversation, namespace: FactorioNamespace
+        self, conversation: Conversation, namespace: FactorioNamespace | None = None
     ) -> List[Message]:
         return conversation.messages
 
@@ -233,7 +233,7 @@ class StructurePreservingFormatter(ConversationFormatter):
         return None
 
     def format_conversation(
-        self, conversation: Conversation, namespace: FactorioNamespace
+        self, conversation: Conversation, namespace: FactorioNamespace | None = None
     ) -> List[Message]:
         formatted = []
 
@@ -243,6 +243,9 @@ class StructurePreservingFormatter(ConversationFormatter):
             messages = conversation.messages[1:]
         else:
             messages = conversation.messages
+
+        if not messages:
+            return formatted
 
         last_message_role = messages[-1].role
 

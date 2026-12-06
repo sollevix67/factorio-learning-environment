@@ -24,7 +24,7 @@ An open source framework for developing and evaluating LLM agents in the game of
 ### Prerequisites
 
 - Docker
-- Python 3.10+
+- Python 3.12 or 3.13 recommended
 - [Factorio](https://www.factorio.com/) (version 2.0.73 or later), only for optional rendering.
 
 ```bash
@@ -50,10 +50,10 @@ Use the CLI:
 source .venv/bin/activate
 
 # Start Factorio cluster
-fle cluster start
+fle cluster start -n 1
 
 # Run evaluation trajectories (requires [eval] dependencies)
-fle eval --config configs/gym_run_config.json
+fle inspect-eval --env-id iron_ore_throughput --max-connections 1
 ```
 
 ## Environment

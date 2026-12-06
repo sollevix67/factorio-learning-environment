@@ -30,88 +30,41 @@ class ChunkedMCTS(MCTS):
         if not program_code:
             return []
 
-        # Try to parse AST to find docstrings
+        lines = program_code.splitlines()
         try:
             module = ast.parse(program_code)
-            # Get all nodes that look like docstrings
-            docstring_nodes = [
-                node
-                for node in module.body
-                if isinstance(node, ast.Expr)
-                and isinstance(node.value, ast.Constant)
-                and isinstance(node.value.value, str)
-                and node.value.value.strip().startswith('"""')
-            ]
-
-            if docstring_nodes:
-                # If we have docstrings, split based on their line numbers
-                chunks = []
-                lines = program_code.splitlines()
-                last_end = 0
-
-                for node in docstring_nodes:
-                    # Get the start line (1-based in AST)
-                    start_line = node.lineno - 1  # Convert to 0-based
-
-                    # Get the chunk from last_end to this docstring
-                    if start_line > last_end:
-                        chunk_lines = lines[last_end:start_line]
-                        chunk_content = "\n".join(chunk_lines).strip()
-                        if chunk_content:
-                            chunks.append(
-                                Program(
-                                    code=chunk_content,
-                                    conversation=Conversation(messages=[]),
-                                )
-                            )
-
-                    # Add all lines until we find the closing docstring
-                    current_chunk = []
-                    docstring_quotes = 1
-
-                    for line in lines[start_line:]:
-                        current_chunk.append(line)
-                        docstring_quotes += line.strip().count('"""')
-                        if docstring_quotes % 2 == 0:
-                            break
-
-                    last_end = start_line + len(current_chunk)
-
-                    # Continue collecting lines until next docstring or end
-                    while last_end < len(lines):
-                        line = lines[last_end]
-                        if line.strip().startswith('"""'):
-                            break
-                        current_chunk.append(line)
-                        last_end += 1
-
-                    chunk_content = "\n".join(current_chunk).strip()
-                    if chunk_content:
-                        chunks.append(
-                            Program(
-                                code=chunk_content,
-                                conversation=Conversation(messages=[]),
-                            )
-                        )
-
-                # Add any remaining code as final chunk
-                if last_end < len(lines):
-                    chunk_content = "\n".join(lines[last_end:]).strip()
-                    if chunk_content:
-                        chunks.append(
-                            Program(
-                                code=chunk_content,
-                                conversation=Conversation(messages=[]),
-                            )
-                        )
-
-                return chunks
-
         except SyntaxError:
             pass  # Fall through to line-based approach
-
-        # Split the code into lines
-        lines = program_code.splitlines()
+        else:
+            ranges = []
+            start = 0
+            has_code = False
+            header_count = 0
+            for node in module.body:
+                line = node.lineno - 1
+                if (
+                    isinstance(node, ast.Expr)
+                    and isinstance(node.value, ast.Constant)
+                    and isinstance(node.value.value, str)
+                    and lines[line][node.col_offset :].startswith('"""')
+                ):
+                    if has_code and line > start:
+                        ranges.append((start, line))
+                        has_code = False
+                    start = line
+                    header_count += 1
+                else:
+                    has_code = True
+            if ranges or header_count > 1:
+                if has_code:
+                    ranges.append((start, len(lines)))
+                return [
+                    Program(
+                        code="\n".join(lines[first:last]).strip(),
+                        conversation=Conversation(messages=[]),
+                    )
+                    for first, last in ranges or [(0, len(lines))]
+                ]
 
         # Check for numbered comments (e.g., "# 1. Do something")
         has_numbered_comments = any(
@@ -125,8 +78,8 @@ class ChunkedMCTS(MCTS):
             current_lines = []
 
             for line in lines:
-                line = line.strip()
-                if not line:
+                stripped = line.strip()
+                if not stripped:
                     if current_lines:
                         current_lines.append("")
                     continue

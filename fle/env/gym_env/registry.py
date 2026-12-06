@@ -95,7 +95,7 @@ class FactorioGymRegistry:
 _registry = FactorioGymRegistry()
 
 
-def make_factorio_env(spec: GymEnvironmentSpec, run_idx: int) -> FactorioGymEnv:
+def make_factorio_env(spec: GymEnvironmentSpec, run_idx: int = 0) -> FactorioGymEnv:
     """Factory function to create a Factorio gym environment.
 
     The instance-creation block (FactorioInstance build + task.setup +

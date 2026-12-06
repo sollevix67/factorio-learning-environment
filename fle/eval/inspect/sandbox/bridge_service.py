@@ -15,7 +15,7 @@ import time
 import traceback
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-import numpy as np
+import numpy as np  # Ensure compatibility with new version
 
 
 class _NumpyEncoder(json.JSONEncoder):
@@ -79,6 +79,17 @@ def _wait_for_rcon(host="localhost", port=27015, timeout=180):
     raise RuntimeError(f"Factorio RCON not available after {timeout}s")
 
 
+def _create_task(env_id):
+    from fle.eval.tasks import TaskFactory
+    from fle.eval.tasks.task_definitions.unbounded.unbounded_tasks import (
+        UNBOUNDED_PRODUCTION_TASKS,
+    )
+
+    # Inspect distinguishes open-play evaluations by name, but Gym uses one task.
+    task_key = "open_play" if env_id in UNBOUNDED_PRODUCTION_TASKS else env_id
+    return TaskFactory.create_task(task_key)
+
+
 def _init_environment():
     """Create FactorioInstance + FactorioGymEnv from environment variables."""
     global _gym_env, _instance
@@ -86,32 +97,20 @@ def _init_environment():
     env_id = os.environ.get("FLE_ENV_ID", "iron_ore_throughput")
     scenario = os.environ.get("FLE_SCENARIO", "default_lab_scenario")
     num_agents = int(os.environ.get("FLE_NUM_AGENTS", "1"))
-
-    # For unbounded/open-play tasks, the gym environment is always "open_play"
-    # which uses DefaultTask. The env_id (e.g. "open_play_production") is just
-    # for task identification in the Inspect eval set.
-    from fle.eval.tasks.task_definitions.unbounded.unbounded_tasks import (
-        UNBOUNDED_PRODUCTION_TASKS,
-    )
-
-    if env_id in UNBOUNDED_PRODUCTION_TASKS:
-        task_key = "open_play"
-    else:
-        task_key = env_id
+    task = _create_task(env_id)
 
     logger.info(
         "Initialising environment: env_id=%s, task_key=%s, scenario=%s, num_agents=%d",
         env_id,
-        task_key,
+        task.task_key,
         scenario,
         num_agents,
     )
 
     _wait_for_rcon()
 
-    from fle.env import FactorioInstance
+    from fle.env import FactorioInstance  # Ensure compatibility with new version
     from fle.env.gym_env.environment import FactorioGymEnv
-    from fle.eval.tasks import TaskFactory
 
     _instance = FactorioInstance(
         address="localhost",
@@ -124,7 +123,6 @@ def _init_environment():
     )
     _instance.set_speed_and_unpause(10)
 
-    task = TaskFactory.create_task(task_key)
     task.setup(_instance)
 
     _gym_env = FactorioGymEnv(instance=_instance, task=task, enable_vision=True)
@@ -304,18 +302,24 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     def _handle_reset(self):
         body = self._read_body()
-        game_state_raw = body.get("game_state", None)
+        game_state_raw = body.get("game_state")
+        game_state = None
 
         if game_state_raw:
             from fle.commons.models.game_state import GameState
 
-            gs = GameState.parse_raw(game_state_raw)
-            _gym_env.reset({"game_state": gs})
-        else:
-            _gym_env.reset()
+            game_state = GameState.parse_raw(game_state_raw)
+
+        if "task_key" in body:
+            task = _create_task(body["task_key"])
+            if task.task_key != _gym_env.task.task_key:
+                task.setup(_instance)
+                _gym_env.task = task
+
+        _gym_env.reset(options={"game_state": game_state})
 
         _game_states.clear()
-        self._send_json({"status": "ok"})
+        self._send_json({"status": "ok", "task_key": _gym_env.task.task_key})
 
     def _handle_screenshot(self):
         namespace = _instance.namespaces[0]

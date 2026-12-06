@@ -6,6 +6,7 @@ from copy import deepcopy
 
 import pytest
 
+from fle.commons.models.game_state import GameState
 from fle.env.entities import Position, Direction
 from fle.env.game_types import Prototype
 
@@ -100,6 +101,25 @@ def test_save_load1(game):
         copied_entities[0]["burner"]["inventory"]["coal"]
         == entities[0]["burner"]["inventory"]["coal"]
     )
+
+
+def test_snapshot_restores_buildings_far_from_origin(game):
+    instance = game.instance
+    rcon = instance.rcon_client
+    rcon.send_command(
+        "/sc local surface = game.surfaces[1]; "
+        'surface.set_tiles({{name="grass-1", position={520, 0}}}); '
+        'surface.create_entity{name="transport-belt", position={520.5, 0.5}, force="player"}'
+    )
+    count_belts = (
+        "/sc rcon.print(game.surfaces[1].count_entities_filtered"
+        '{position={520.5, 0.5}, radius=1, name="transport-belt"})'
+    )
+    assert rcon.send_command(count_belts) == "1"
+
+    instance.reset(GameState.parse_raw(GameState.from_instance(instance).to_raw()))
+
+    assert rcon.send_command(count_belts) == "1"
 
 
 def test_benchmark(game):

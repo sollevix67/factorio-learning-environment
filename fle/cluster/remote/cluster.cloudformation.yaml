@@ -30,6 +30,14 @@ Parameters:
     Type: String
     Default: Z0016048OGLKTD0CDDJM
     Description: Hosted Zone ID
+  FactorioAdminCIDR:
+    Type: String
+    AllowedPattern: '^([0-9]{1,3}\.){3}[0-9]{1,3}/([1-9]|[12][0-9]|3[0-2])$'
+    Description: IPv4 CIDR allowed to access Factorio RCON
+  FactorioRconSecretArn:
+    Type: String
+    AllowedPattern: '^arn:[^:]+:secretsmanager:[^:]+:[0-9]{12}:secret:.+$'
+    Description: ARN of the Secrets Manager secret containing the RCON password
 
 Resources:
   # ECS Cluster
@@ -57,7 +65,11 @@ Resources:
       TaskRoleArn: !Ref ECSTaskRole
       ContainerDefinitions:
         - Name: factorio
-          Image: public.ecr.aws/j0c1a2v4/paperclipmaximiser/factorio:latest
+          Image: docker.io/factoriotools/factorio:2.0.73
+          User: '1000:1000'
+          Secrets:
+            - Name: FACTORIO_RCON_PASSWORD
+              ValueFrom: !Ref FactorioRconSecretArn
           PortMappings:
             - ContainerPort: 34197
               HostPort: 34197
@@ -76,9 +88,13 @@ Resources:
           LinuxParameters:
             InitProcessEnabled: true
           EntryPoint:
-            - bash
-            - /scenario.sh
-            - default_lab_scenario
+            - /bin/sh
+            - -ec
+            - |
+              exec /opt/factorio/bin/x64/factorio \
+                --start-server-load-scenario default_lab_scenario \
+                --rcon-port 27015 \
+                --rcon-password "${FACTORIO_RCON_PASSWORD:?Missing RCON password}"
           MountPoints:
             - SourceVolume: scenario
               ContainerPath: /opt/factorio/scenarios
@@ -149,6 +165,13 @@ Resources:
                   - logs:PutLogEvents
                   - logs:CreateLogGroup
                 Resource: "*"
+        - PolicyName: ReadRconPassword
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref FactorioRconSecretArn
 
   # ECS Service
   FactorioService:
@@ -209,7 +232,7 @@ Resources:
         - IpProtocol: tcp
           FromPort: 27015
           ToPort: 27015
-          CidrIp: 0.0.0.0/0
+          CidrIp: !Ref FactorioAdminCIDR
 
   # Routing Tables
   PublicRouteTable:

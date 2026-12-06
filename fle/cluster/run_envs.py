@@ -14,7 +14,8 @@ from platformdirs import user_state_dir
 
 START_RCON_PORT = 27000
 START_GAME_PORT = 34197
-RCON_PASSWORD = "factorio"
+DEFAULT_RCON_PASSWORD = "factorio"
+RCON_PASSWORD = os.getenv("FACTORIO_RCON_PASSWORD") or DEFAULT_RCON_PASSWORD
 
 
 def resolve_state_dir() -> Path:
@@ -105,7 +106,7 @@ class ComposeGenerator:
         args = [
             f"--port {self.internal_game_port}",
             f"--rcon-port {self.internal_rcon_port}",
-            f"--rcon-password {self.rcon_password}",
+            f'--rcon-password "$${{FACTORIO_RCON_PASSWORD:-{DEFAULT_RCON_PASSWORD}}}"',
             "--server-settings /opt/factorio/config/server-settings.json",
             "--map-gen-settings /opt/factorio/config/map-gen-settings.json",
             "--map-settings /opt/factorio/config/map-settings.json",
@@ -117,7 +118,7 @@ class ComposeGenerator:
         if self.scenario == "open_world":
             args.append(f"--map-gen-seed {self.map_gen_seed}")
         # Always enable mods directory for bundled mod-list config
-        args.append("--mod-directory /opt/factorio/mods")
+        args.append("--mod-directory /tmp/fle-mods")
         factorio_bin = f"{self._emulator()} /opt/factorio/bin/x64/factorio".strip()
         factorio_cmd = " ".join([factorio_bin, launch_command] + args)
         # Remove DLC data dirs so the server runs vanilla base-game only;
@@ -128,6 +129,8 @@ class ComposeGenerator:
             f"rm -rf /opt/factorio/data/elevated-rails "
             f"/opt/factorio/data/quality "
             f"/opt/factorio/data/space-age && "
+            f"mkdir -p /tmp/fle-mods && "
+            f"cp /opt/factorio/fle-mods/mod-list.json /tmp/fle-mods/mod-list.json && "
             f"exec {factorio_cmd}'"
         )
 
@@ -182,8 +185,9 @@ class ComposeGenerator:
             raise ValueError(f"Bundled mods directory '{mods_dir}' does not exist.")
         return {
             "source": str(mods_dir.resolve()),
-            "target": "/opt/factorio/mods",
+            "target": "/opt/factorio/fle-mods",
             "type": "bind",
+            "read_only": True,
         }
 
     def _save_volume(self):
@@ -251,9 +255,10 @@ class ComposeGenerator:
                 "command": self._command(),
                 "deploy": {"resources": {"limits": {"cpus": "1", "memory": "1024m"}}},
                 "entrypoint": [],
+                "environment": ["FACTORIO_RCON_PASSWORD"],
                 "ports": [
                     f"{host_game}:{self.internal_game_port}/udp",
-                    f"{host_rcon}:{self.internal_rcon_port}/tcp",
+                    f"127.0.0.1:{host_rcon}:{self.internal_rcon_port}/tcp",
                 ],
                 "pull_policy": "missing",
                 "restart": "unless-stopped",

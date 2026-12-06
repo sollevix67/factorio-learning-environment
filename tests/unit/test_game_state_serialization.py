@@ -8,6 +8,8 @@ saved snapshots and on every GameState restore.
 """
 
 import json
+import pickle
+from unittest.mock import Mock
 
 from fle.commons.models.game_state import GameState
 from fle.env.entities import Inventory
@@ -42,6 +44,39 @@ class TestGameStateToRaw:
             {"iron-plate": 10},
             {"copper-cable": 7, "coal": 1},
         ]
+
+    def test_snapshot_keeps_serializable_agent_variables(self):
+        namespace = Mock()
+        values = {"count": 2, "label": "ore", "stock": {"ore": [2, 3, None]}}
+        namespace.persistent_vars = {**values, "unsupported": lambda: None}
+        namespace._save_entity_state.return_value = "entities"
+        namespace._save_research_state.return_value = None
+        namespace.inspect_inventory.return_value = {}
+        namespace.get_messages.return_value = []
+        instance = Mock(first_namespace=namespace, namespaces=[namespace])
+
+        snapshot = GameState.from_instance(instance)
+        restored = GameState.parse_raw(snapshot.to_raw())
+
+        assert pickle.loads(restored.namespaces[0]) == values
+        namespace._save_entity_state.assert_called_once_with(
+            distance=None, compress=True, encode=True
+        )
+
+    def test_parse_preserves_legacy_single_agent_snapshots(self):
+        variables = pickle.dumps({"count": 2})
+        restored = GameState.parse_raw(
+            json.dumps(
+                {
+                    "entities": "entities",
+                    "inventory": {"iron-ore": 3},
+                    "namespace": variables.hex(),
+                    "research": None,
+                }
+            )
+        )
+        assert restored.inventories == [{"iron-ore": 3}]
+        assert restored.namespaces == [variables]
 
 
 class TestResetClientInventorySerialization:
