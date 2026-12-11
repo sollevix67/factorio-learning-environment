@@ -84,7 +84,7 @@ class RunResults:
         stds = []
         for depth in depths:
             values = rewards_by_depth[depth]
-            means.append(np.mean(values) if values else 0)
+            means.append(np.mean(values, dtype=float) if values else 0)
             stds.append(np.std(values) if values else 0)
 
         # Create the plot

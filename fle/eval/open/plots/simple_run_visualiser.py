@@ -538,7 +538,7 @@ class ProgressionVisualizer:
 
                 # Resize if too large (max 256x256)
                 if size > 256:
-                    tile = tile.resize((256, 256), Image.Resampling.LANCZOS)
+                    tile = tile.resize((256, 256), Image.LANCZOS)
 
                 # Convert to RGBA if needed
                 if tile.mode != "RGBA":

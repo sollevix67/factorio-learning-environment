@@ -12,7 +12,7 @@ from fle.commons.db_client import DBClient
 from fle.commons.models.program import Program
 from fle.env import FactorioInstance
 
-load_dotenv()
+load_dotenv(".env")
 
 
 class BlueprintsToPrograms:
@@ -28,7 +28,7 @@ class BlueprintsToPrograms:
         """
         self.db_config = db_config
         self.system_prompt = system_prompt
-        self.conn = psycopg2.connect(**db_config)
+        self.conn = psycopg2.connect(**db_config)  # Ensure db_config is valid
 
     def _get_blueprint_scenarios(
         self, limit: int = 100, version: str = "v1.4"

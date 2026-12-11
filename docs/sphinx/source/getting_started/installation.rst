@@ -7,7 +7,7 @@ Prerequisites
 Before installing FLE, ensure you have:
 
 - **Docker**: Required for running Factorio server instances
-- **Python 3.10+**: The minimum Python version supported
+- **Python 3.12 or 3.13**
 - **Factorio** (version 1.1.110): Only needed for optional rendering with graphics
 
 Installation Methods

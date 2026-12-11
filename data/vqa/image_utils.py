@@ -9,7 +9,7 @@ from fle.commons.models.rendered_image import RenderedImage
 from dotenv import load_dotenv
 from data.vqa.utils import get_dataset_dir
 
-load_dotenv()
+load_dotenv(".env")
 
 
 def get_blueprint_name(blueprint: Dict[str, Any], metadata: Dict[str, Any]) -> str:
@@ -233,7 +233,7 @@ def generate_image_path_and_id(
 #     Path(file_path).parent.mkdir(parents=True, exist_ok=True)
 #
 #     # Save the image
-#     image.save(file_path)
+#     image.save(file_path, quality=95)
 #
 #     return image_id
 
@@ -359,9 +359,7 @@ def load_image_and_metadata(
     return str(image_path), metadata
 
 
-def get_image_full_path(
-    image_id: str, base_dir: str | Path | None = None
-) -> str:
+def get_image_full_path(image_id: str, base_dir: str | Path | None = None) -> str:
     """
     Get the full filesystem path for an image given its ID.
 

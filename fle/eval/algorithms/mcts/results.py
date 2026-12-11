@@ -8,7 +8,7 @@ import neptune
 
 # Load environment variables
 os.environ.update({"FORCE_COLOR": "1", "TERM": "xterm-256color"})
-load_dotenv()
+load_dotenv(encoding="utf-8")
 
 
 async def main():

@@ -15,7 +15,7 @@ import json
 from dataclasses import dataclass
 from fle.commons.cluster_ips import get_local_container_ips
 
-load_dotenv()
+load_dotenv(dotenv_path=Path(".env"))
 
 
 @dataclass

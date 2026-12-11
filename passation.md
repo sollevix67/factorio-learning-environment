@@ -55,3 +55,10 @@
 - À deux travailleurs sur Factorio 2.0.73, 72 cas d’intégration passent. Deux assertions historiques sur les déplacements produisent les mêmes écarts chiffrés sur `dd8858e7`. Le test du four relevé lors de l’audit passe.
 - Les 59 tests unitaires passent sur une archive du contenu indexé, sous Python 3.12 avec les extras MCP et évaluation. La roue a été construite à partir de cette archive. Les 10 tests des protocoles et de la persistance passent aussi sous Python 3.13 avec l’autre génération de FastMCP. Ruff passe sur les fichiers Python indexés.
 - La carte Graphify et sa vue arborescente ont été régénérées avec 8 678 nœuds et 19 915 liens. Les conteneurs jetables ont été retirés et Docker Desktop a été arrêté. Le contrôle automatique a bloqué la suppression récursive d’un répertoire temporaire du premier test de roue.
+
+## 11 décembre 2026 — Publication des modifications restantes
+
+- Passation relue et Graphify consulté. Après `faefb5d1`, 30 fichiers de code ou de configuration restent modifiés et les sorties Graphify sont présentes localement. Le lot restant est vérifié avant publication.
+- Les appels incompatibles dans les scripts ont été rétablis, le calcul UCT est isolé de NumPy global et le profil Claude utilise `claude-sonnet-4-6`. La documentation d’installation indique Python 3.12 et 3.13 conformément au manifeste.
+- Les 59 tests unitaires passent sous Python 3.12 avec les dépendances mises à jour. Ruff passe sur les fichiers modifiés. La construction de l’archive source et de la roue confirme leur plage Python et l’exclusion des sorties Graphify.
+- Les vues et l’index Graphify sont versionnés. Le graphe régénéré compte 8 678 nœuds et 19 918 liens. Git ignore le cache et les fichiers de travail du générateur.

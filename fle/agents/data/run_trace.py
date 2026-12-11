@@ -6,7 +6,7 @@ from fle.commons.db_client import DBClient
 from fle.env import FactorioInstance
 
 # Load environment variables
-load_dotenv()
+load_dotenv(".env")
 
 
 async def evaluate_program_trace(version: int = 330) -> None:

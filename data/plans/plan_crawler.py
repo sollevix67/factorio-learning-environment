@@ -164,7 +164,7 @@ class FactorioCrawler:
         string = ""
         try:
             response = self.client.chat.completions.create(
-                model="gpt-4o",
+                model="gpt-4",
                 messages=[
                     {"role": "system", "content": extract_steps},
                     {"role": "user", "content": content[:4000]},

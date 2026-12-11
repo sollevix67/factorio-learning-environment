@@ -9,7 +9,7 @@ from fle.env import FactorioInstance
 from fle.commons.models.program import Program
 from fle.commons.cluster_ips import get_local_container_ips
 
-load_dotenv()
+load_dotenv(".env")
 
 
 def get_program_chain_backtracking(conn, version: int):

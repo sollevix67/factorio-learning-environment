@@ -35,7 +35,7 @@ class MultiagentUnboundedThroughputTaskConfig(BaseModel):
     class Config:
         frozen = True
         extra = "forbid"
-        arbitrary_types_allowed = True
+        arbitrary_types_allowed = False
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for compatibility with existing code."""

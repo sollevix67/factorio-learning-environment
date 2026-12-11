@@ -112,7 +112,7 @@ def plot_histograms(blueprints: List[Blueprint]):
     # Histogram of unique entity names
     unique_lengths = [len(bp.names) for bp in blueprints]
     ax1.hist(unique_lengths, bins=30, edgecolor="black")
-    ax1.set_title("Unique Entity Types per Blueprint")
+    ax1.set_title("Unique Entity Types per Blueprint", fontsize=12)
     ax1.set_xlabel("Number of Unique Entity Types")
     ax1.set_ylabel("Frequency")
     ax1.grid(True, alpha=0.3)

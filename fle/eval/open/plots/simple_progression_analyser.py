@@ -10,7 +10,7 @@ import os
 from dotenv import load_dotenv
 from eval.open.plots.simple_run_visualiser import Node
 
-load_dotenv()
+load_dotenv(".env")
 
 
 class StatsResult(NamedTuple):
@@ -100,7 +100,7 @@ class ProgressionAnalyzer:
 
         return StatsResult(
             mean=np.mean(values),
-            median=np.median(values),
+            median=np.median(values, axis=0),
             std=np.std(values, ddof=1) if len(values) > 1 else 0.0,
         )
 

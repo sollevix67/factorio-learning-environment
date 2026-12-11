@@ -313,7 +313,7 @@ def main():
     # Upload to HuggingFace
     print("\nUploading to HuggingFace...")
     api = HfApi(token=os.getenv("HF_TOKEN"))
-    api.upload_large_folder(
+    api.upload_folder(
         folder_path=str(dataset_dir),
         repo_id="Noddybear/fle_vqa",
         repo_type="dataset",

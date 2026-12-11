@@ -596,7 +596,7 @@ Only return python code between ```python and ``` tags, nothing else.
 
         elif self.config.model == "claude-3":
             response = self.anthropic.messages.create(
-                model="claude-3-5-sonnet-20241022",
+                model="claude-sonnet-4-6",
                 temperature=self.config.temperature,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=4096,

@@ -61,6 +61,7 @@ Do not encapsulate your code in a function - just write it as if you were typing
 You are now ready to begin playing FactoryEnv! Good luck!
 """
 
+
 async def main():
     try:
         db_client = await create_db_client(max_conversation_length=40)
@@ -91,7 +92,9 @@ async def main():
 
     if not instances:
         raise ValueError("MCTS requires Factorio instances.")
-    mcts_config.system_prompt = SYSTEM_PROMPT + "\n\n" + instances[0].get_system_prompt()
+    mcts_config.system_prompt = (
+        SYSTEM_PROMPT + "\n\n" + instances[0].get_system_prompt()
+    )
 
     # Initialize factory singleton
     factory.initialize(
@@ -112,5 +115,6 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.get_event_loop().set_debug(True)
+    if os.name == "nt":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     asyncio.run(main())

@@ -869,7 +869,7 @@ class ConnectEntities(Tool):
 
         # Calculate relative position
         relative_pos = (
-            numpy.sign(source_pos.x - target_pos.x),
+            numpy.sign(source_pos.x - target_pos.x).item(),
             numpy.sign(source_pos.y - target_pos.y),
         )
 

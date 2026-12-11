@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 
 from data.vqa.utils import get_dataset_dir
 
-load_dotenv()
+load_dotenv(dotenv_path=".env")
 STEP = 32
 
 

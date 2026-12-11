@@ -116,7 +116,7 @@ async def get_seed_programs(
                 ]
             )
             try:
-                messages = conversation.model_dump()["messages"]
+                messages = conversation.dict()["messages"]
             except:
                 messages = conversation.dict()["messages"]
             if not objective.strip().startswith('"""'):

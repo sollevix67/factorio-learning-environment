@@ -33,7 +33,7 @@ from fle.eval.algorithms.mcts.plan_sampler import PlanSampler
 # Configure environment
 os.environ.update({"FORCE_COLOR": "1", "TERM": "xterm-256color"})
 
-load_dotenv()
+load_dotenv(".env")
 # MODEL = "ft:gpt-4o-mini-2024-07-18:paperplane-ai:mcts-pruned-unmasked:AYH6LsSe"
 MODEL = "ft:gpt-4o-mini-2024-07-18:paperplane-ai:mcts-pruned-masked:AYIViDdb"
 
@@ -184,7 +184,7 @@ async def get_seed_programs(
                     Message(role="assistant", content=objective),
                 ]
             )
-            messages = conversation.model_dump()["messages"]
+            messages = conversation.dict()["messages"]
             if not objective.strip().startswith('"""'):
                 objective = '"""\n' + objective
 
@@ -287,7 +287,7 @@ async def main():
 
     # Run search
     print("Starting MCTS search...")
-    await parallel_mcts.search(n_iterations=1000, skip_failures=False)
+    await parallel_mcts.search(n_iterations=1000)
 
 
 if __name__ == "__main__":

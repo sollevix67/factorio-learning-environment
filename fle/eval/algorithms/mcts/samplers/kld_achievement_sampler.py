@@ -53,7 +53,7 @@ class KLDiversityAchievementSampler(DBSampler):
             return scores
 
         # Use robust scaling to handle outliers
-        q25, q75 = np.percentile(scores, [25, 75])
+        q25, q75 = np.percentile(scores, [25, 75], axis=0)
         iqr = q75 - q25
         if iqr == 0:
             # If IQR is 0, use standard scaling

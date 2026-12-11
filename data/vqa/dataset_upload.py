@@ -123,7 +123,7 @@ def upload_to_huggingface(
 
     # Create the repository if it doesn't exist
     try:
-        create_repo(repo_id, repo_type="dataset", private=private)
+        create_repo(repo_id, repo_type="dataset", private=private, exist_ok=True)
         print(f"Created new dataset repository: {repo_id}")
     except Exception as e:
         print(f"Repository might already exist or error creating: {e}")

@@ -17,7 +17,7 @@ from fle.env import FactorioInstance
 from fle.eval.algorithms.beam.beam_search import ParallelBeamConfig, ParallelBeamSearch
 
 os.environ.update({"FORCE_COLOR": "1", "TERM": "xterm-256color"})
-load_dotenv()
+load_dotenv(encoding="utf-8")
 
 
 def create_factorio_instances() -> List[FactorioInstance]:

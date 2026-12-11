@@ -35,7 +35,7 @@ from ..mcts import MCTS, GroupedFactorioLogger, InstanceGroup
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-load_dotenv()
+load_dotenv(override=True)
 
 
 @dataclass
@@ -425,13 +425,23 @@ class ParallelBeamSearch:
     async def _update_beam_groups(self, best_programs):
         """Commit one depth before publishing any updated beam heads."""
         updates = []
-        with self.db_client.get_connection() as conn, conn, closing(conn.cursor()) as cur:
+        with (
+            self.db_client.get_connection() as conn,
+            conn,
+            closing(conn.cursor()) as cur,
+        ):
             for group, program in zip(self.beam_groups, best_programs):
                 program_id, created_at = self._insert_program(
                     cur, program, sqlite=isinstance(conn, sqlite3.Connection)
                 )
                 updates.append(
-                    (group, program, copy.deepcopy(program.conversation), program_id, created_at)
+                    (
+                        group,
+                        program,
+                        copy.deepcopy(program.conversation),
+                        program_id,
+                        created_at,
+                    )
                 )
 
         for group, program, conversation, program_id, created_at in updates:
@@ -514,7 +524,9 @@ class ParallelBeamSearch:
                 results = await asyncio.gather(*tasks, return_exceptions=True)
                 for group, result in zip(self.beam_groups, results):
                     if isinstance(result, BaseException):
-                        logger.warning("Beam group %s failed: %r", group.group_id, result)
+                        logger.warning(
+                            "Beam group %s failed: %r", group.group_id, result
+                        )
                     elif result:
                         all_programs.extend(result)
 

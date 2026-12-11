@@ -14,5 +14,6 @@ tests
 *.egg-info
 build
 dist
+graphify-out
 outputs
 logs
