@@ -23,3 +23,21 @@
 - Le point d’entrée de la tâche ECS a été démarré localement avec un secret de test. Le déploiement CloudFormation n’a pas été exécuté.
 - Les deux essais Inspect via la CLI ont abouti avec un modèle simulé et un seul serveur. Les métriques affichent séparément le quota atteint et sa proportion. La suite ciblée donne 95 réussites, dont 21 sur Factorio. Les tests des protocoles requérant l’extra MCP ont aussi été exécutés dans les environnements compatibles.
 - Le paquet a été construit à partir du contenu indexé. Ruff et le contrôle de syntaxe JavaScript passent. Le serveur jetable a été arrêté. La carte Graphify locale contient 8 594 nœuds et 19 529 liens. Le commit conserve la plage de versions du manifeste publié et y applique les corrections de dépendances nécessaires.
+
+## 11 décembre 2026 — Audit de reprise
+
+- Passation relue. La première requête Graphify s’est terminée avec un code 1 et une sortie vide. Un index local est présent.
+- L’audit couvre `factorio-learning-environment`, dont `main` pointe sur `6ea4de0b`. La copie de travail contient 33 fichiers suivis déjà modifiés et un répertoire `graphify-out` non suivi.
+- La requête Graphify a abouti avec `python -X utf8 -m graphify query`. Les entrées Factorio, Gym et Inspect ont servi à répartir la revue avec les parcours CLI, déploiement et données.
+- La venv Python 3.13.17 passe `uv pip check`. Le contrôle du verrou local signale un écart avec le manifeste de travail. Le moteur Docker Linux est arrêté au premier contrôle.
+- La compilation couvre 550 fichiers Python suivis, sans erreur de syntaxe. L’aide de la CLI s’ouvre. La suite `tests/unit` donne 19 réussites et quatre tests ignorés dans la venv de travail.
+- `graphify update` a revérifié les sources et régénéré la vue des communautés. La topologie reste à 8 594 nœuds.
+- L’installation des dépendances dans un environnement isolé avec l’extra MCP permet d’exécuter les 23 tests unitaires. Tous passent. La roue se construit, et le contrôle depuis son contenu confirme que la CLI ne trouve pas le contexte Docker lors du premier lancement sandbox.
+- La vue arborescente Graphify a été régénérée. Docker Desktop a été démarré pour les essais, avec deux serveurs Factorio 2.0.73 dans le projet Compose jetable `fle-audit-4d19e8`.
+- Les revues ciblées ont confirmé sur des doubles les problèmes de reprise de conversation, de sélection des solveurs Inspect, de décodage RCON concurrent et d’import de plusieurs scripts de données et de recherche.
+- Sur Factorio 2.0.73, la restauration a perdu 500 unités d’eau et un module de vitesse pourtant présents dans l’instantané. La lecture de l’observation Gym sans recherche active a échoué sur la valeur de progression.
+- La sélection d’intégration a donné 28 réussites et un échec sur la production du four. L’échec se reproduit seul. Lors d’un essai instrumenté, `sleep(5)` a comptabilisé 300 ticks tandis que Factorio en a exécuté 130. Le four a ensuite produit trois plaques.
+- Une évaluation Inspect via la CLI, avec un modèle simulé et un échantillon, a produit son résultat. Un dépôt MCP temporaire a confirmé que la restauration laisse les fichiers modifiés en place et que l’annulation après réouverture peut sauter le commit précédent.
+- Le rapport priorise la fidélité des instantanés, l’attente en ticks réels, le décodage concurrent et la validité des scores. Deux observations secondaires concernent les durées `sleep` absentes des journaux Inspect et les guides marqués comme traités après un délai d’attente du modèle.
+- La revue AWS et PostgreSQL est restée statique. Les deux serveurs et leur réseau ont été retirés et Docker Desktop a été arrêté. La politique d’exécution a refusé la suppression récursive du répertoire temporaire d’audit.
+- L’index Graphify local vérifié compte 8 594 nœuds et 19 529 liens. Ses vues locale et arborescente sont à jour sur les sources auditées. La passation constitue le changement de cet audit à publier.
