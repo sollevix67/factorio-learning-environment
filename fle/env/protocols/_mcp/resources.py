@@ -11,6 +11,11 @@ from fle.env.utils.controller_loader.system_prompt_generator import (
 )
 from mcp.types import Annotations
 
+try:
+    from fastmcp.resources import ResourceContent
+except ImportError:
+    ResourceContent = None
+
 
 # ============== RESOURCES ==============
 # These are read-only operations that return data
@@ -227,7 +232,7 @@ async def warnings() -> list:
 
 
 @mcp.resource("fle://render/{center_x}/{center_y}/{radius}", mime_type="image/png")
-async def render_at(center_x: str, center_y: str, radius: int = 32) -> bytes:
+async def render_at(center_x: str, center_y: str, radius: int = 32):
     """
     Get a rendered image of the current factory state as a base64-encoded PNG.
 
@@ -259,7 +264,10 @@ async def render_at(center_x: str, center_y: str, radius: int = 32) -> bytes:
                 "Failed to render: Game state not properly initialized or player entity invalid"
             )
 
-        return img._repr_png_()
+        png = img._repr_png_()
+        if ResourceContent is not None:
+            return [ResourceContent(png, mime_type="image/png")]
+        return png
 
     except Exception as e:
         raise Exception(f"Error rendering: {str(e)}")

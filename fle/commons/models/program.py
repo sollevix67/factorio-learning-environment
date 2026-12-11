@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 from typing import Dict, List, Optional
 
@@ -55,6 +56,16 @@ class Program(BaseModel):
 
     @classmethod
     def from_row(cls, row: Dict):
+        row = dict(row)
+        for column in (
+            "conversation_json",
+            "state_json",
+            "meta",
+            "achievements_json",
+            "timing_metrics_json",
+        ):
+            if isinstance(row.get(column), str):
+                row[column] = json.loads(row[column])
         return cls(
             id=row["id"],
             code=row["code"],
@@ -79,7 +90,10 @@ class Program(BaseModel):
             advantage=row["advantage"],
             ticks=row["ticks"],
             timing_metrics=[
-                TimingMetrics.parse_raw(m) for m in row["timing_metrics_json"]
+                TimingMetrics.model_validate_json(metric)
+                if isinstance(metric, str)
+                else TimingMetrics.model_validate(metric)
+                for metric in row["timing_metrics_json"]
             ]
             if row.get("timing_metrics_json")
             else [],

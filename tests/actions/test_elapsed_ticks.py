@@ -21,80 +21,19 @@ def game(instance):
     instance.reset()
 
 
-def test_sleep_elapsed_ticks_and_timing(game):
-    """Test that sleep adds correct ticks and sleeps for appropriate real-world time."""
-    # Test at normal speed (1x)
-    game.instance.set_speed_and_unpause(1.0)
+@pytest.mark.parametrize("seconds,speed", [(2, 1.0), (1, 2.0), (5, 10.0)])
+def test_sleep_waits_for_real_game_ticks(game, seconds, speed):
+    instance = game.instance
+    instance.set_speed_and_unpause(speed)
 
-    # Get initial elapsed ticks
-    initial_ticks = game.instance.get_elapsed_ticks()
+    def game_tick():
+        return int(instance.rcon_client.send_command("/sc rcon.print(game.tick)"))
 
-    # Sleep for 2 seconds and measure real-world time
-    sleep_seconds = 2
-    start_time = time.time()
-    game.sleep(sleep_seconds)
-    end_time = time.time()
-    real_sleep_time = end_time - start_time
-
-    # Check elapsed ticks - should add 2 * 60 = 120 ticks
-    final_ticks = game.instance.get_elapsed_ticks()
-    ticks_added = final_ticks - initial_ticks
-
-    assert ticks_added == sleep_seconds * 60, (
-        f"Expected {sleep_seconds * 60} ticks, got {ticks_added}"
-    )
-    assert abs(real_sleep_time - sleep_seconds) < 0.1, (
-        f"Expected ~{sleep_seconds}s sleep, got {real_sleep_time:.2f}s"
-    )
-
-
-def test_sleep_with_different_game_speeds(game):
-    """Test sleep timing at different game speeds."""
-    sleep_seconds = 1
-
-    # Test at 2x speed
-    game.instance.set_speed_and_unpause(2.0)
-    initial_ticks = game.instance.get_elapsed_ticks()
-
-    start_time = time.time()
-    game.sleep(sleep_seconds)
-    end_time = time.time()
-    real_sleep_time = end_time - start_time
-
-    final_ticks = game.instance.get_elapsed_ticks()
-    ticks_added = final_ticks - initial_ticks
-
-    # Should still add 60 ticks (standard time)
-    assert ticks_added == sleep_seconds * 60, (
-        f"Expected {sleep_seconds * 60} ticks, got {ticks_added}"
-    )
-    # Should sleep for 0.5 seconds in real-world time (1/2 speed)
-    expected_real_time = sleep_seconds / 2.0
-    assert abs(real_sleep_time - expected_real_time) < 0.1, (
-        f"Expected ~{expected_real_time}s sleep, got {real_sleep_time:.2f}s"
-    )
-
-    # Test at 10x speed
-    game.instance.set_speed_and_unpause(10.0)
-    initial_ticks = game.instance.get_elapsed_ticks()
-
-    start_time = time.time()
-    game.sleep(sleep_seconds)
-    end_time = time.time()
-    real_sleep_time = end_time - start_time
-
-    final_ticks = game.instance.get_elapsed_ticks()
-    ticks_added = final_ticks - initial_ticks
-
-    # Should still add 60 ticks (standard time)
-    assert ticks_added == sleep_seconds * 60, (
-        f"Expected {sleep_seconds * 60} ticks, got {ticks_added}"
-    )
-    # Should sleep for 0.1 seconds in real-world time (1/10 speed)
-    expected_real_time = sleep_seconds / 10.0
-    assert abs(real_sleep_time - expected_real_time) < 0.05, (
-        f"Expected ~{expected_real_time}s sleep, got {real_sleep_time:.2f}s"
-    )
+    elapsed_before = instance.get_elapsed_ticks()
+    tick_before = game_tick()
+    assert game.sleep(seconds)
+    assert game_tick() - tick_before >= seconds * 60
+    assert instance.get_elapsed_ticks() - elapsed_before == seconds * 60
 
 
 def test_move_to_elapsed_ticks_and_timing(game):

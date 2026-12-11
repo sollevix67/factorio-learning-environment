@@ -648,7 +648,7 @@ class PlanningMCTS(MCTS):
 
         try:
             # Single API call to generate n_samples completions
-            response = self.llm.call(
+            response = await self.llm.acall(
                 messages=formatted_messages,
                 n_samples=generation_params.n,
                 temperature=generation_params.temperature,
@@ -659,6 +659,7 @@ class PlanningMCTS(MCTS):
             )
 
             outputs = []
+            usage = getattr(response, "usage", None)
             try:
                 messages = conversation.model_dump()["messages"]
             except:
@@ -672,16 +673,9 @@ class PlanningMCTS(MCTS):
                         id=hash((str_output, json.dumps(messages))),
                         response=str_output,  # I think this could also be multiple
                         conversation=conversation,
-                        token_usage=response.usage.output_tokens
-                        + response.usage.input_tokens
-                        if hasattr(response, "usage")
-                        else None,
-                        completion_token_usage=response.usage.output_tokens
-                        if hasattr(response, "usage")
-                        else None,
-                        prompt_token_usage=response.usage.input_tokens
-                        if hasattr(response, "usage")
-                        else None,
+                        token_usage=usage.output_tokens + usage.input_tokens if usage else None,
+                        completion_token_usage=usage.output_tokens if usage else None,
+                        prompt_token_usage=usage.input_tokens if usage else None,
                         version=self.version,
                         version_description=self.version_description,
                         meta=meta,
@@ -696,17 +690,15 @@ class PlanningMCTS(MCTS):
                             id=hash((str_output, json.dumps(messages))),
                             response=str_output,
                             conversation=conversation,
-                            token_usage=response.usage.total_tokens
-                            // generation_params.n
-                            if hasattr(response, "usage")
+                            token_usage=usage.total_tokens // generation_params.n
+                            if usage
                             else None,
-                            completion_token_usage=response.usage.completion_tokens
+                            completion_token_usage=usage.completion_tokens
                             // generation_params.n
-                            if hasattr(response, "usage")
+                            if usage
                             else None,
-                            prompt_token_usage=response.usage.prompt_tokens
-                            // generation_params.n
-                            if hasattr(response, "usage")
+                            prompt_token_usage=usage.prompt_tokens // generation_params.n
+                            if usage
                             else None,
                             version=self.version,
                             version_description=self.version_description,

@@ -67,7 +67,7 @@ COPY fle/eval/inspect/sandbox/supervisord.conf /etc/supervisor/conf.d/fle.conf
 
 # --- Entrypoint ---
 COPY fle/eval/inspect/sandbox/entrypoint.sh /opt/fle/entrypoint.sh
-RUN chmod +x /opt/fle/entrypoint.sh
+RUN sed -i 's/\r$//' /opt/fle/entrypoint.sh && chmod +x /opt/fle/entrypoint.sh
 
 # Environment variables for FLE path resolution
 ENV FLE_MODS_DIR="/opt/fle/mods"

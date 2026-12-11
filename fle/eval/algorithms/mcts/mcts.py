@@ -368,7 +368,7 @@ class MCTS:
             else:
                 start_state = self.initial_state
                 self.evaluator.instances[0].reset(start_state)
-                entities = self.evaluator.instances[0].get_entities()
+                entities = self.evaluator.instances[0].namespace.get_entities()
                 conversation = Conversation(
                     messages=[
                         Message(role="system", content=self.system_prompt),

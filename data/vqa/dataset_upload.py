@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Upload VQA dataset to Hugging Face with each JSONL file as a separate split.
+Upload VQA dataset to Hugging Face with one split per task.
 """
 
 from pathlib import Path
@@ -10,9 +10,11 @@ import json
 from huggingface_hub import create_repo
 from typing import Dict, List, Any
 
+from data.vqa.utils import get_dataset_dir, get_split_name
+
 # Dataset configuration
 DATASET_NAME = "factorio-vqa"  # Change this to your desired dataset name
-DATASET_DIR = Path("dataset")
+DATASET_DIR = get_dataset_dir()
 IMAGE_BASE_DIR = Path("../../../dataset/images")  # Adjust based on your setup
 
 
@@ -25,56 +27,37 @@ def load_jsonl(file_path: Path) -> List[Dict[str, Any]]:
     return data
 
 
-def get_split_name(filename: str) -> str:
-    """Extract a clean split name from the filename."""
-    # Remove the date suffix and .jsonl extension
-    name = filename.replace(".jsonl", "")
-
-    # Handle different naming patterns
-    if "_2025-" in name:
-        name = name.split("_2025-")[0]
-    elif "_mc_2025-" in name:
-        name = name.split("_mc_2025-")[0] + "_mc"
-
-    return name
-
-
 def prepare_dataset_splits() -> Dict[str, pd.DataFrame]:
     """Load all JSONL files and prepare them as dataset splits."""
-    splits = {}
+    splits: dict[str, list[dict[str, Any]]] = {}
 
     # Find all JSONL files
-    jsonl_files = list(DATASET_DIR.glob("*.jsonl"))
+    jsonl_files = sorted(DATASET_DIR.glob("*.jsonl"))
     print(f"Found {len(jsonl_files)} JSONL files")
 
     for jsonl_file in jsonl_files:
         split_name = get_split_name(jsonl_file.name)
         print(f"Processing {jsonl_file.name} as split '{split_name}'")
 
-        # Load the data
         data = load_jsonl(jsonl_file)
+        for row in data:
+            row.setdefault("image", row.get("image_id", ""))
+        splits.setdefault(split_name, []).extend(data)
+        print(f"  Loaded {len(data)} examples")
 
-        # Convert to DataFrame for easier handling
-        df = pd.DataFrame(data)
-
-        # Ensure all required columns exist
-        required_columns = ["question", "answer", "image"]
-        for col in required_columns:
-            if col not in df.columns:
-                print(f"Warning: Missing column '{col}' in {jsonl_file.name}")
-
-        splits[split_name] = df
-        print(f"  Loaded {len(df)} examples")
-
-    return splits
+    return {name: pd.DataFrame(rows) for name, rows in splits.items() if rows}
 
 
 def resolve_image_path(image_id: str) -> str:
     """Resolve the full path to an image given its ID."""
     # The image_id already contains the subdirectory (e.g., "blueprints/abc123.png")
-    full_path = IMAGE_BASE_DIR / image_id
+    if not image_id:
+        return None
+    full_path = DATASET_DIR / image_id
+    if not full_path.is_file():
+        full_path = IMAGE_BASE_DIR / image_id
 
-    if not full_path.exists():
+    if not full_path.is_file():
         print(f"Warning: Image not found at {full_path}")
         return None
 

@@ -1,6 +1,6 @@
 services:
   default:
-    image: fle-sandbox:0.4.8
+    image: fle-sandbox:0.4.8-2
     init: true
     cpus: 1.5
     mem_limit: 2048m

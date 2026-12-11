@@ -1,13 +1,14 @@
 import json
 import os
 
-from eval.algorithms.mcts import (
+from fle.eval.algorithms.mcts import (
     KLDiversityAchievementSampler,
     ParallelMCTSConfig,
     ParallelPlanningMCTS,
     PlanningMCTS,
 )
-from eval.open.auto_curriculum.plan_sampler import PlanSampler
+from fle.eval.algorithms.mcts.plan_sampler import PlanSampler
+from fle.eval.algorithms.mcts.mcts_factory import PLAN_PROMPT_DIR
 
 from fle.commons.models.conversation import Conversation
 from fle.commons.models.message import Message
@@ -17,7 +18,6 @@ os.environ["FORCE_COLOR"] = "1"
 os.environ["TERM"] = "xterm-256color"
 
 import concurrent
-import os
 from typing import List, Tuple
 
 from fle.agents.formatters.conversation_formatter_abc import PLANNING_ADDITION_PROMPT
@@ -26,7 +26,7 @@ from fle.commons.cluster_ips import get_local_container_ips
 from dotenv import load_dotenv
 from rich import print
 
-from fle.commons.db_client import DBClient
+from fle.commons.db_client import create_db_client
 from fle.commons.models.game_state import GameState
 from fle.env import FactorioInstance
 
@@ -100,7 +100,7 @@ async def get_seed_programs(
             if not game_state:
                 continue
 
-            objective, response = plan_sampler(instance, game_state)
+            objective, response = await plan_sampler(instance, game_state)
 
             if len(objective) < 100:
                 continue
@@ -153,19 +153,11 @@ async def main():
     objective_model = (
         "ft:gpt-4o-2024-08-06:paperplane-ai:fact-self-gen-planning:AQzcPI91"
     )
-    step_executor_prompt_path = (
-        r"../../../data/prompts/bottoms_up_prompts/finetuning_prompts/step_supervised"
-    )
-    step_generator_prompt_path = (
-        r"../../../data/prompts/bottoms_up_prompts/finetuning_prompts/step_generator"
-    )
-    executor_plan_prompt_path = (
-        r"../../../data/prompts/bottoms_up_prompts/finetuning_prompts/executor_plan"
-    )
-    step_judge_prompt_path = (
-        r"../../../data/prompts/bottoms_up_prompts/finetuning_prompts/step_judge"
-    )
-    objective_model_prompt_path = r"../../../data/prompts/bottoms_up_prompts/finetuning_prompts/system_message_policy_self_gen.md"
+    step_executor_prompt_path = PLAN_PROMPT_DIR / "step_supervised"
+    step_generator_prompt_path = PLAN_PROMPT_DIR / "step_generator"
+    executor_plan_prompt_path = PLAN_PROMPT_DIR / "executor_plan"
+    step_judge_prompt_path = PLAN_PROMPT_DIR / "step_judge"
+    objective_model_prompt_path = PLAN_PROMPT_DIR / "system_message_policy_self_gen.md"
     version = 101
     version = 43
     version_description = (
@@ -174,13 +166,7 @@ async def main():
 
     # Initialize components
     llm = APIFactory(step_executor_model_path)
-    db_client = DBClient(
-        host=os.getenv("SKILLS_DB_HOST"),
-        port=os.getenv("SKILLS_DB_PORT"),
-        dbname=os.getenv("SKILLS_DB_NAME"),
-        user=os.getenv("SKILLS_DB_USER"),
-        password=os.getenv("SKILLS_DB_PASSWORD"),
-    )
+    db_client = await create_db_client()
 
     instances = create_factorio_instances()
     for instance in instances:
@@ -193,7 +179,7 @@ async def main():
     initial_state = GameState.from_instance(instances[0])
 
     # load from prompts/bottoms_up_prompts/system_message_policy_self_gen into string
-    with open(objective_model_prompt_path, "r") as f:
+    with objective_model_prompt_path.open(encoding="utf-8") as f:
         system_prompt = f.read().format(schema=instances[0].get_system_prompt())
 
     print("Initializing MCTS...")

@@ -86,22 +86,23 @@
 
             // Populate leaderboard
             const leaderboardRows = document.getElementById('leaderboard-rows');
-            leaderboardRows.innerHTML = '';
+            leaderboardRows.replaceChildren();
             
             leaderboardData.forEach((model, index) => {
                 const row = document.createElement('div');
                 row.className = 'table-row data-cell';
-                row.innerHTML = `
-                    <div class="rank">${index + 1}</div>
-                    <div class="name">${model.name}</div>
-                    <div>${model.productionScore}</div>
-                    <div>${model.milestones}</div>
-                    <div>${model.automationMilestones}</div>
-                    <div>${model.labTasksSuccessRate}%</div>
-                    <div>${model.mostComplexItem}</div>
-                    <div>${model.submittedBy}</div>
-                    <div>${model.submissionDate}</div>
-                `;
+                const values = [
+                    index + 1, model.name, model.productionScore, model.milestones,
+                    model.automationMilestones, `${model.labTasksSuccessRate}%`,
+                    model.mostComplexItem, model.submittedBy, model.submissionDate,
+                ];
+                const classes = ['rank', 'name'];
+                values.forEach((value, column) => {
+                    const cell = document.createElement('div');
+                    cell.className = classes[column] ?? '';
+                    cell.textContent = value;
+                    row.appendChild(cell);
+                });
                 leaderboardRows.appendChild(row);
             });
 
@@ -112,4 +113,4 @@
         loadLeaderboardData();
     </script>
 </body>
-</html> 
+</html>

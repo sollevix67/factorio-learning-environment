@@ -1,4 +1,18 @@
+import os
+import re
 from pathlib import Path
+
+
+def get_dataset_dir(output_dir: str | Path | None = None) -> Path:
+    if output_dir is None:
+        output_dir = os.getenv("VQA_DATASET_DIR") or "dataset"
+    return Path(output_dir)
+
+
+def get_split_name(filename: str) -> str:
+    name = Path(filename).stem
+    name = re.sub(r"\.batch-[0-9a-f]{32}$", "", name)
+    return name.split("_2025-", maxsplit=1)[0]
 
 
 def find_blueprints_dir() -> Path:

@@ -1,14 +1,17 @@
 # qa_hook.py
 import json
-import os
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import List, Dict, Any, Optional
+from uuid import uuid4
 
 from inspect_ai.hooks import Hooks, hooks, TaskEnd
 
 from inspect_ai.log import EvalLog, EvalSample
 from dotenv import load_dotenv
+
+from data.vqa.utils import get_dataset_dir
 
 load_dotenv()
 STEP = 32
@@ -17,15 +20,14 @@ STEP = 32
 class VQAPairsSerializer:
     """Serializer for VQA pairs that collects and saves QA data to JSONL files."""
 
-    def __init__(self, output_dir: str = "./dataset"):
+    def __init__(self, output_dir: str | Path | None = None):
         """
         Initialize the serializer.
 
         Args:
             output_dir: Directory where JSONL files will be saved
         """
-        self.output_dir = Path(output_dir)
-        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.output_dir = get_dataset_dir(output_dir)
 
     def collect_qa_pairs(self, sample: EvalSample) -> List[Dict[str, Any]]:
         """
@@ -38,7 +40,7 @@ class VQAPairsSerializer:
             List of QA pair dictionaries with normalized structure
         """
         qa_pairs = []
-        metadata = sample.metadata
+        metadata = sample.metadata or {}
 
         # Collect from different task types
         task_qa_fields = [
@@ -86,9 +88,8 @@ class VQAPairsSerializer:
                 if isinstance(field_data, list):
                     for qa in field_data:
                         normalized = normalizer(qa, metadata)
-                        if "image_id" not in normalized.keys():
-                            normalized["image_id"] = metadata.get("image", "")
                         if normalized:
+                            normalized.setdefault("image_id", metadata.get("image", ""))
                             qa_pairs.append(normalized)
 
         return qa_pairs
@@ -534,7 +535,7 @@ class VQAPairsSerializer:
         qa_pairs: List[Dict[str, Any]],
         task_name: str,
         timestamp: Optional[str] = None,
-    ) -> Path:
+    ) -> Path | None:
         """
         Save QA pairs to a JSONL file.
 
@@ -544,27 +545,31 @@ class VQAPairsSerializer:
             timestamp: Optional timestamp string (defaults to current time)
 
         Returns:
-            Path to the saved JSONL file
+            Path to the saved JSONL file, or None if there are no pairs
         """
-        if timestamp is None:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        if not qa_pairs:
+            return None
+        timestamp = timestamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+        task_slug = Path(task_name.replace("\\", "/")).name
+        filepath = self.output_dir / f"{task_slug}.batch-{uuid4().hex}.jsonl"
+        self.output_dir.mkdir(parents=True, exist_ok=True)
 
-        filename = f"{task_name}.jsonl"  # _{timestamp}.jsonl"
-        filepath = self.output_dir / filename
-
-        if qa_pairs:
-            with open(filepath, "w") as f:
+        temporary_path = None
+        try:
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.output_dir, delete=False
+            ) as temp:
+                temporary_path = Path(temp.name)
                 for qa_pair in qa_pairs:
-                    # Add metadata
-                    qa_pair["timestamp"] = timestamp
-                    qa_pair["task_name"] = task_name
-
-                    # Write as JSONL
-                    f.write(json.dumps(qa_pair) + "\n")
-
+                    entry = {**qa_pair, "timestamp": timestamp, "task_name": task_name}
+                    temp.write(json.dumps(entry) + "\n")
+            temporary_path.replace(filepath)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
         return filepath
 
-    def save_from_eval_log(self, eval_log: EvalLog) -> Path:
+    def save_from_eval_log(self, eval_log: EvalLog) -> Path | None:
         """
         Extract and save all QA pairs from an evaluation log.
 
@@ -572,11 +577,11 @@ class VQAPairsSerializer:
             eval_log: The evaluation log containing samples with QA pairs
 
         Returns:
-            Path to the saved JSONL file
+            Path to the saved JSONL file, or None if there are no pairs
         """
         all_qa_pairs = []
 
-        for sample in eval_log.samples:
+        for sample in eval_log.samples or ():
             qa_pairs = self.collect_qa_pairs(sample)
             all_qa_pairs.extend(qa_pairs)
 
@@ -600,6 +605,7 @@ class VQAPairsSerializer:
             Path to the merged file
         """
         merged_path = self.output_dir / output_file
+        self.output_dir.mkdir(parents=True, exist_ok=True)
 
         with open(merged_path, "w") as outfile:
             for jsonl_file in self.output_dir.glob(pattern):
@@ -676,14 +682,17 @@ class VQAPairsSerializer:
 class VQAPairsHook(Hooks):
     """Hook that automatically serializes QA pairs after evaluation."""
 
-    def __init__(self, output_dir: str = os.getenv("VQA_DATASET_DIR")):
-        self.serializer = VQAPairsSerializer(output_dir)
+    def __init__(self, output_dir: str | Path | None = None):
+        self.output_dir = output_dir
 
     async def on_task_end(self, task: TaskEnd):
         """Called after evaluation completes."""
         log = task.log
-        filepath = self.serializer.save_from_eval_log(log)
-        stats = self.serializer.get_statistics(filepath)
+        serializer = VQAPairsSerializer(self.output_dir)
+        filepath = serializer.save_from_eval_log(log)
+        if filepath is None:
+            return log
+        stats = serializer.get_statistics(filepath)
 
         print(f"\nVQA Pairs saved to: {filepath}")
         print(f"Statistics: {json.dumps(stats, indent=2)}")

@@ -126,6 +126,10 @@ exclude = [
 [tool.hatch.build.targets.wheel]
 packages = ["fle"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"pyproject.toml" = "fle/eval/inspect/sandbox/build-files/pyproject.toml"
+"README.md" = "fle/eval/inspect/sandbox/build-files/README.md"
+
 [tool.pytest.ini_options]
 pythonpath = "fle/env"
 testpaths = "tests"

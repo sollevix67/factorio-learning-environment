@@ -98,7 +98,7 @@ class A2AFactorioNamespace(FactorioNamespace):
                         "messageId": msg.message_id,
                         "sender": msg.metadata.get("sender", ""),
                         "message": content,
-                        "timestamp": int(msg.metadata.get("timestamp", 0)),
+                        "timestamp": float(msg.metadata.get("timestamp", 0)),
                         "recipient": msg.metadata.get("recipient"),
                     }
                 )

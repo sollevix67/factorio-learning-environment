@@ -138,7 +138,7 @@ class FactorioCrawler:
             f.write(f"URL: {url}\n\n")
             f.write(content)
 
-    def classify_content(self, content: str) -> bool:
+    def classify_content(self, content: str) -> Optional[bool]:
         """Use GPT-4 to classify if content contains instructions"""
         try:
             response = self.client.chat.completions.create(
@@ -151,10 +151,13 @@ class FactorioCrawler:
                     },  # Truncate to avoid token limits
                 ],
             )
-            return response.choices[0].message.content.strip().lower() == "true"
+            verdict = response.choices[0].message.content.strip().lower()
+            if verdict in ("true", "false"):
+                return verdict == "true"
+            logger.warning("Unexpected guide classification: %r", verdict)
         except Exception as e:
             logger.error(f"Error classifying content: {e}")
-            return False
+        return None
 
     def extract_steps(self, content: str) -> Optional[str]:
         """Extract steps from content using GPT-4"""
@@ -222,14 +225,18 @@ class FactorioCrawler:
                 self.save_raw_content(content, url)
 
                 # Classify content
-                if not self.classify_content(content):
+                guide = self.classify_content(content)
+                if guide is None:
+                    continue
+                if not guide:
                     self.mark_url_visited(url)
                     continue
 
                 # Extract and save steps
                 root = self.extract_steps(content)
-                if root is not None:
-                    self.save_guide(root, url)
+                if not root:
+                    continue
+                self.save_guide(root, url)
 
                 # Mark URL as visited after processing
                 self.mark_url_visited(url)

@@ -20,7 +20,6 @@ from inspect_ai import eval
 
 # Import all tasks from the task modules
 from data.vqa.tasks import *
-from data.vqa.hook import *
 
 
 @task
@@ -135,5 +134,5 @@ if __name__ == "__main__":
     dataset = comprehensive_action_task(subset="title")
     # Example: Run a denoising task
     results = eval(
-        tasks=[], model=model, limit=1, log_dir="../../../logs", hooks=[VQAPairsHook()]
+        tasks=[], model=model, limit=1, log_dir="../../../logs"
     )

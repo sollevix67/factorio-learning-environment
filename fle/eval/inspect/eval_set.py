@@ -6,6 +6,7 @@ configuration are injected by the caller, keeping task definitions DRY.
 """
 
 import os
+from collections.abc import Collection
 from typing import Optional, Tuple
 
 from inspect_ai import Task
@@ -37,6 +38,16 @@ __all__ = [
 
 
 SandboxConfig = Optional[Tuple[str, str]]
+
+
+def select_solver_name(default: str, compatible: Collection[str]) -> str:
+    name = os.getenv("FLE_SOLVER") or default
+    if name not in compatible:
+        choices = ", ".join(compatible)
+        raise ValueError(
+            f"Solver {name!r} is incompatible with this task. Choose {choices}."
+        )
+    return name
 
 
 def create_throughput_task(

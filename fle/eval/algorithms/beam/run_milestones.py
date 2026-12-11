@@ -11,14 +11,13 @@ from fle.commons.cluster_ips import get_local_container_ips
 from dotenv import load_dotenv
 
 from fle.agents.formatters import RecursiveReportFormatter
-from fle.commons.db_client import DBClient
-from fle.env import FactorioInstance, GameState
+from fle.commons.db_client import create_db_client
+from fle.commons.models.game_state import GameState
+from fle.env import FactorioInstance
 from fle.eval.algorithms.beam import MilestonesBeamSearchExecutor
 from fle.eval.algorithms.mcts import SupervisedExecutorConfig
-from fle.eval.tasks.throughput_task import (
-    LAB_PLAY_POPULATED_STARTING_INVENTORY,
-    ThroughputTask,
-)
+from fle.eval.tasks.task_definitions.lab_play.throughput_tasks import STEEL_PLATE_THROUGHPUT
+from fle.eval.tasks.task_definitions.task_registry import create_task
 
 os.environ.update({"FORCE_COLOR": "1", "TERM": "xterm-256color"})
 load_dotenv()
@@ -123,16 +122,6 @@ def initiate_executor(
     return executor
 
 
-def initiate_task_configs(input_task):
-    if input_task["task_type"] == "populated_lab_play":
-        input_task["config"]["starting_inventory"] = (
-            LAB_PLAY_POPULATED_STARTING_INVENTORY
-        )
-        return ThroughputTask(**input_task["config"])
-    task_config = ThroughputTask(**input_task["config"])
-    return task_config
-
-
 def initialise_starting_state(instance, task, reset_game_state):
     # reset the instance
     instance.reset(reset_game_state)
@@ -214,21 +203,12 @@ OBSERVATION_SPACE = """You observe the STDOUT and STDERR of your program.
     
     This response indicates that `print(get_entities())` was called at line 78 to get state of the entities on the map. There are four stone furnaces, two of which are working and two of which have no ingredients to smelt. Non-working entities can be determined by checking the `warnings` and `status` fields."""
 
-path = Path(__file__).parent.parent / "MANUAL_short.md"
-with open(path, "r") as f:
-    MANUAL = f.read()
+MANUAL = Path(__file__).with_name("MANUAL_short.md").read_text(encoding="utf-8")
 
 
 async def main():
     try:
-        db_client = DBClient(
-            max_conversation_length=40,
-            host=os.getenv("SKILLS_DB_HOST"),
-            port=os.getenv("SKILLS_DB_PORT"),
-            dbname=os.getenv("SKILLS_DB_NAME"),
-            user=os.getenv("SKILLS_DB_USER"),
-            password=os.getenv("SKILLS_DB_PASSWORD"),
-        )
+        db_client = await create_db_client(max_conversation_length=40)
     except Exception:
         print(
             "\033[91mError connecting to the database. Please check your credentials and try again.\033[91m"
@@ -270,10 +250,9 @@ async def main():
     api_factory = APIFactory(model=model_to_evaluate)
     version_description = "eval_agentic_supervised"
 
-    task_folder = Path(__file__).parent.parent.parent / "tasks" / "task_definitions"
     result_path = Path(__file__).parent.parent.parent / "tasks" / "supervised_results"
 
-    tasks = ["steel_plate_throughput_16"]
+    tasks = [STEEL_PLATE_THROUGHPUT]
     search_type = "beam_supervised"
     search_iterations = 1
 
@@ -313,10 +292,7 @@ async def main():
     )
 
     for task_key in tasks:
-        # read in the input task
-        with open(os.path.join(task_folder, f"{task_key}.json"), "r") as f:
-            input_task = json.load(f)
-        task = initiate_task_configs(input_task)
+        task = create_task(task_key)
         task = initialise_starting_state(instances[0], task, zero_state)
         config_dict = {
             "iterations": search_iterations,
@@ -326,14 +302,14 @@ async def main():
         # save the config dict
         with open(os.path.join(save_path, f"{task_key}_config.json"), "w") as f:
             json.dump(config_dict, f)
-        print(f"Starting MCTS search for task {task.task}")
+        print(f"Starting MCTS search for task {task.task_key}")
         results = await executor.search_supervised(
             n_iterations=search_iterations,
             skip_failures=False,
             task=task,
             run_id=f"{task_key}_{dt_string}",
         )
-        print(f"Task: {task.task} has been completed")
+        print(f"Task: {task.task_key} has been completed")
         result_dict = {
             "results": results,
             "starting_inventory": task.starting_inventory,
@@ -351,5 +327,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.get_event_loop().set_debug(True)
-    asyncio.run(main())
+    asyncio.run(main(), debug=True)

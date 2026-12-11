@@ -395,7 +395,9 @@ class ChunkedMCTS(MCTS):
         self, n_iterations: int, samples_per_iteration: int, skip_failures: bool = False
     ):
         for iteration in range(n_iterations):
-            await self.run_iteration(samples_per_iteration, skip_failures, iteration)
+            await self.run_iteration(
+                samples_per_iteration, skip_failures, iteration, n_iterations
+            )
             self.evaluator.logger.update_progress()
 
     async def run_iteration(
@@ -405,7 +407,7 @@ class ChunkedMCTS(MCTS):
         start_state = parent.state if parent else self.initial_state
         if not parent:
             self.evaluator.instances[0].reset(start_state)
-            entities = self.evaluator.instances[0].get_entities()
+            entities = self.evaluator.instances[0].namespace.get_entities()
             conversation = Conversation(
                 messages=[
                     Message(role="system", content=self.system_prompt),

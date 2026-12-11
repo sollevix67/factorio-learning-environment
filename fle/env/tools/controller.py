@@ -10,7 +10,7 @@ import warnings
 
 warnings.filterwarnings("ignore", category=SyntaxWarning, module="slpp")
 
-from slpp import slpp as lua, ParseError
+from slpp import ParseError, SLPP
 
 from fle.env.entities import Direction
 from fle.env.lua_manager import LuaScriptManager
@@ -189,6 +189,7 @@ class Controller:
 
     def _get_command(self, command, parameters=[], measured=True):
         if command in self.script_dict:
+            lua = SLPP()
             script = f"{COMMAND} " + self.script_dict[command]
             for index in range(len(parameters)):
                 script = script.replace(
@@ -207,6 +208,7 @@ class Controller:
     def _execute_once(self, *args) -> Tuple[Dict, Any, str]:
         """Execute a single command attempt, returns (result, elapsed, lua_response)"""
         start = time.time()
+        lua = SLPP()
         parameters = [lua.encode(arg) for arg in args]
         invocation = f"pcall(storage.actions.{self.name}{(', ' if parameters else '') + ','.join(parameters)})"
         wrapped = f"{COMMAND} a, b = {invocation}; {_RESPONSE_WRAPPER}"
@@ -296,6 +298,7 @@ class Controller:
         lua_response = ""
         try:
             start = time.time()
+            lua = SLPP()
             parameters = [lua.encode(arg) for arg in args]
             invocation = f"pcall(storage.actions.{self.name}{(', ' if parameters else '') + ','.join(parameters)})"
             wrapped = f"{COMMAND} a, b = {invocation}; {_RESPONSE_WRAPPER}"

@@ -2,6 +2,7 @@
 from concurrent import futures
 from typing import List, Tuple
 
+import data.vqa.hook  # noqa: F401 - register the dataset export hook
 from data.vqa.tasks.blueprints.denoising.task import simple_denoising_blueprint_task
 from data.vqa.tasks.factory import factory_task
 from data.vqa.tasks.terrain.task import terrain_task
@@ -99,7 +100,6 @@ def create_factorio_instances() -> List[FactorioInstance]:
 
 if __name__ == "__main__":
     from inspect_ai import eval
-    from data.vqa.hook import VQAPairsHook
 
     model = ["anthropic/claude-sonnet-4-20250514"]
 
@@ -134,7 +134,6 @@ if __name__ == "__main__":
         limit=25,
         fail_on_error=0.5,
         log_dir="../../logs",
-        hooks=[VQAPairsHook()],
     )
     # #spatial_context_sandbox_task(qa_pairs_per_blueprint=20),
     # #direction_mc_task(questions_per_blueprint=10),

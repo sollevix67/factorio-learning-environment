@@ -125,30 +125,25 @@ storage.actions.save_entity_state = function(player_index, distance, player_enti
                 for i = 1, #entity.fluidbox do
                     local fluid = entity.fluidbox[i]
                     if fluid then
-                        table.insert(state.fluid_box, {
+                        state.fluid_box[i] = {
                             name = '"' .. fluid.name .. '"',
                             amount = serialize_number(fluid.amount),
                             temperature = serialize_number(fluid.temperature)
-                        })
+                        }
                     end
                 end
             end
 
             -- Handle burner state
             if entity.burner then
-                -- Factorio 2.0: currently_burning may be a LuaItemPrototype userdata
-                local burning_name = nil
-                if entity.burner.currently_burning then
-                    -- Try to get the name safely (could be userdata or table)
-                    local ok, name = pcall(function()
-                        return entity.burner.currently_burning.name
-                    end)
-                    if ok and name then
-                        burning_name = '"' .. tostring(name) .. '"'
-                    end
+                -- In Factorio 2.0 the fuel's name can itself be a LuaItemPrototype.
+                local fuel = entity.burner.currently_burning
+                local burning_name = fuel and fuel.name
+                if burning_name and type(burning_name) ~= "string" then
+                    burning_name = burning_name.name
                 end
                 state.burner = {
-                    currently_burning = burning_name,
+                    currently_burning = burning_name and '"' .. burning_name .. '"',
                     remaining_burning_fuel = serialize_number(entity.burner.remaining_burning_fuel or 0),
                     heat = serialize_number(entity.burner.heat or 0)
                 }

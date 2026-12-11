@@ -1,5 +1,7 @@
+import logging
 import os
 import time
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 
 from dulwich.objects import Blob, Tree, Commit
@@ -7,6 +9,8 @@ from dulwich.repo import Repo
 
 from fle.env import FactorioInstance
 from fle.commons.models.game_state import GameState
+
+logger = logging.getLogger(__name__)
 
 
 class FactorioMCPRepository:
@@ -90,7 +94,7 @@ class FactorioMCPRepository:
             # Initialize undo stack with commit history
             if self.branch in refs_dict:
                 history = self.get_history(max_count=100)
-                self.undo_stack = [commit["id"] for commit in history]
+                self.undo_stack = [commit["id"] for commit in reversed(history)]
         except Exception as e:
             print(f"Error loading existing repository state: {str(e)}")
             # Provide fallback to prevent startup failure
@@ -99,6 +103,7 @@ class FactorioMCPRepository:
 
     def _init_repo(self):
         """Initialize the repository with an empty commit"""
+        self.repo.refs.set_symbolic_ref(b"HEAD", self.branch)
         initial_state = GameState.from_instance(self.instance)
         self.commit(initial_state, "Initial state", None)
 
@@ -224,36 +229,22 @@ class FactorioMCPRepository:
         commit.commit_timezone = commit.author_timezone = 0
         commit.message = message.encode("utf-8")
 
-        # Add parent if exists
-        try:
-            refs_dict = self.repo.refs.as_dict()
-            if self.branch in refs_dict:
-                commit.parents = [refs_dict[self.branch]]
-        except Exception as e:
-            # No parent, this is the first commit
-            print(
-                f"No parent commit found (this may be normal for first commit): {str(e)}"
-            )
-            pass
+        parent = self.repo.refs.as_dict().get(self.branch)
+        if parent is not None:
+            commit.parents = [parent]
 
         # Add the commit object to the object store
         self.repo.object_store.add_object(commit)
 
-        # Update HEAD and branch reference properly
-        commit_id = commit.id.decode("utf-8")
-
-        # Update the refs - use set_if_equals for safety
-        old_ref = None
-        try:
-            if self.branch in self.repo.refs:
-                old_ref = self.repo.refs[self.branch]
-        except Exception:
-            pass
-
-        # Update ref with proper atomic operation if possible
-        self.repo.refs.set_if_equals(self.branch, old_ref, commit.id)
+        if parent is None:
+            updated = self.repo.refs.add_if_new(self.branch, commit.id)
+        else:
+            updated = self.repo.refs.set_if_equals(self.branch, parent, commit.id)
+        if not updated:
+            raise RuntimeError("The checkpoint branch changed during commit")
 
         # Update our internal tracking to match refs state
+        commit_id = commit.id.decode("utf-8")
         self.branches[self.current_branch] = commit_id
 
         # Add to undo stack
@@ -267,7 +258,7 @@ class FactorioMCPRepository:
 
         return commit_id
 
-    def restore_files_from_commit(self, commit_id: str) -> Dict[str, str]:
+    def restore_files_from_commit(self, commit_id: str | bytes) -> Dict[str, str]:
         """
         Restore files from a specific commit to the working directory.
         Returns a dict of files that were restored.
@@ -276,43 +267,22 @@ class FactorioMCPRepository:
             commit_id.encode("utf-8") if isinstance(commit_id, str) else commit_id
         )
         restored_files = {}
+        commit = self.repo.object_store[commit_id]
+        tree = self.repo.object_store[commit.tree]
+        working_dir = Path(self.instance_repo_dir).resolve()
+        for name, _, blob_id in tree.items():
+            name = name.decode("utf-8")
 
-        try:
-            # Get the commit
-            try:
-                commit = self.repo.object_store[commit_id]
-            except KeyError:
-                self.repo.object_store.add_objects_from_pack(commit_id)
-                commit = self.repo.object_store[commit_id]
-
-            # Get the tree
-            tree = self.repo.object_store[commit.tree]
-
-            # Restore each file from the tree
-            for name, entry in tree.items():
-                name = name.decode("utf-8")
-
-                # Skip gamestate.json as it's handled by apply_to_instance
-                if name == "gamestate.json":
-                    continue
-
-                mode, blob_id = entry
-                blob = self.repo.object_store[blob_id]
-
-                # Determine file path
-                file_path = os.path.join(self.instance_repo_dir, name)
-
-                # Create parent directories if needed
-                os.makedirs(os.path.dirname(file_path), exist_ok=True)
-
-                # Write the file
-                with open(file_path, "wb") as f:
-                    f.write(blob.data)
-
-                restored_files[name] = f"Restored ({len(blob.data)} bytes)"
-
-        except Exception as e:
-            print(f"Error restoring files from commit {commit_id}: {str(e)}")
+            if name == "gamestate.json":
+                continue
+            file_path = (working_dir / name).resolve()
+            relative_path = file_path.relative_to(working_dir)
+            if relative_path.parts and relative_path.parts[0].lower() == ".git":
+                raise ValueError("A checkpoint cannot write to its Git metadata")
+            blob = self.repo.object_store[blob_id]
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            file_path.write_bytes(blob.data)
+            restored_files[name] = f"Restored ({len(blob.data)} bytes)"
 
         return restored_files
 
@@ -354,120 +324,48 @@ class FactorioMCPRepository:
         """List all tags and their commit IDs"""
         return self.tags
 
-    def checkout(self, ref: str) -> str:
-        """
-        Checkout a specific commit, branch, or tag.
-        This changes internal state AND restores files to working directory.
-        """
-        refs_dict = self.repo.refs.as_dict()
-
-        # Check if it's a tag
-        if ref in self.tags:
-            ref = self.tags[ref]
-            tag_ref = f"refs/tags/{ref}".encode("utf-8")
-            if tag_ref in refs_dict:
-                commit_id = refs_dict[tag_ref]
-            else:
-                # Fall back to our tracked tag
-                commit_id = ref.encode("utf-8") if isinstance(ref, str) else ref
-
-        # Handle branch name
-        elif ref in self.branches:
-            self.current_branch = ref
-            self.branch = f"refs/heads/{ref}".encode("utf-8")
-            if self.branch in refs_dict:
-                commit_id = refs_dict[self.branch]
-            else:
-                print(f"Warning: Branch {ref} not found in refs")
-                return None
+    def checkout(self, ref: str, *, restore_game: bool = False) -> str:
+        """Restore a checkpoint and make it the current version."""
+        branch = self.branch
+        if ref in self.branches and ref not in self.tags:
+            branch = f"refs/heads/{ref}".encode("utf-8")
+            commit_id = self.repo.refs[branch]
         else:
-            # Handle commit ID directly
-            commit_id = ref.encode("utf-8") if isinstance(ref, str) else ref
-            # This is a detached HEAD state
-            self.current_branch = None
+            commit_id = self.tags.get(ref, ref).encode("utf-8")
+        previous_head = self.repo.refs[branch]
 
-        # Update HEAD reference properly using symbolic ref API for branches
-        try:
-            if self.current_branch:
-                # Symbolic ref for branch
-                self.repo.refs.set_symbolic_ref(b"HEAD", self.branch)
-            else:
-                # Direct ref for detached HEAD
-                self.repo.refs[b"HEAD"] = commit_id
+        if restore_game:
+            if not self.apply_to_instance(commit_id):
+                raise RuntimeError(f"Failed to restore checkpoint {ref}")
+        else:
+            self.restore_files_from_commit(commit_id)
 
-            # Make sure refs are written to disk
-            self.repo.refs.pack_refs()
+        if not self.repo.refs.set_if_equals(branch, previous_head, commit_id):
+            raise RuntimeError("The checkpoint branch changed during restoration")
+        self.repo.refs.set_symbolic_ref(b"HEAD", branch)
+        self.branch = branch
+        self.current_branch = branch.decode("utf-8").removeprefix("refs/heads/")
+        self._load_existing_state()
+        return commit_id.decode("utf-8")
 
-            # Restore files from the commit
-            restored = self.restore_files_from_commit(commit_id)
-            if restored:
-                print(f"Restored {len(restored)} files from commit")
-
-        except Exception as e:
-            print(f"Warning: Error updating HEAD reference: {str(e)}")
-
-        # Return the commit ID as string for consistency
-        return commit_id.decode("utf-8") if isinstance(commit_id, bytes) else commit_id
-
-    def apply_to_instance(self, commit_id: Optional[str] = None) -> bool:
+    def apply_to_instance(self, commit_id: str | bytes | None = None) -> bool:
         """Apply a specific commit to the game instance and restore files"""
-        if commit_id is None:
-            # Use current HEAD properly
-            try:
-                # Get HEAD properly, following symrefs if needed
-                refs_dict = self.repo.refs.as_dict()
-                head_value = refs_dict.get(b"HEAD")
-
-                # If HEAD is a symbolic ref, follow it
-                if head_value and head_value.startswith(b"ref: "):
-                    ref_name = head_value[5:]
-                    if ref_name in refs_dict:
-                        commit_id = refs_dict[ref_name]
-                    else:
-                        raise ValueError(
-                            f"Symbolic ref {ref_name.decode('utf-8')} not found"
-                        )
-                else:
-                    commit_id = head_value
-
-                if not commit_id:
-                    raise ValueError("No current commit to apply")
-            except Exception as e:
-                raise ValueError(f"Error getting current HEAD: {str(e)}")
-        else:
-            commit_id = (
-                commit_id.encode("utf-8") if isinstance(commit_id, str) else commit_id
-            )
-
         try:
-            # Get the commit - ensure it's loaded from disk if needed
-            try:
-                commit = self.repo.object_store[commit_id]
-            except KeyError:
-                # Try to load the commit from the on-disk repository
-                self.repo.object_store.add_objects_from_pack(commit_id)
-                commit = self.repo.object_store[commit_id]
-
-            # Get the tree
+            if commit_id is None:
+                commit_id = self.repo.refs[self.branch]
+            elif isinstance(commit_id, str):
+                commit_id = commit_id.encode("utf-8")
+            commit = self.repo.object_store[commit_id]
             tree = self.repo.object_store[commit.tree]
-
-            # Get the state blob
             if b"gamestate.json" in tree:
                 state_id = tree[b"gamestate.json"][1]
                 state_blob = self.repo.object_store[state_id]
-                state_json = state_blob.data.decode("utf-8")
-
-                # Parse and apply state
-                state = GameState.parse_raw(state_json)
+                state = GameState.parse_raw(state_blob.data.decode("utf-8"))
                 self.instance.reset(game_state=state)
-
-                # Also restore files
                 self.restore_files_from_commit(commit_id)
-
-                print("Instance reset and files restored")
                 return True
-        except Exception as e:
-            print(f"Error applying commit {commit_id}: {str(e)}")
+        except Exception:
+            logger.exception("Error applying checkpoint %s", commit_id)
 
         return False
 
@@ -477,46 +375,10 @@ class FactorioMCPRepository:
         Returns the commit ID that was restored, or None if no more history.
         """
         if len(self.undo_stack) <= 1:
-            return None  # Nothing to undo
-
-        # Remove current commit from stack
-        self.undo_stack.pop()
-
-        # Get previous commit
-        if not self.undo_stack:
             return None
-
-        prev_commit_id = self.undo_stack[-1]
-        commit_id_bytes = prev_commit_id.encode("utf-8")
-
-        try:
-            # Get the old ref to use with atomic operation
-            old_ref = None
-            if self.branch in self.repo.refs:
-                old_ref = self.repo.refs[self.branch]
-
-            # Update refs with proper atomic operation
-            self.repo.refs.set_if_equals(self.branch, old_ref, commit_id_bytes)
-
-            # Update branch tracking
-            if self.current_branch:
-                self.branches[self.current_branch] = prev_commit_id
-
-            # Update HEAD reference properly
-            if self.current_branch:
-                # Use symbolic ref for branch
-                self.repo.refs.set_symbolic_ref(b"HEAD", self.branch)
-            else:
-                # Direct ref for detached HEAD
-                self.repo.refs[b"HEAD"] = commit_id_bytes
-
-            # Make sure refs are written to disk
-            self.repo.refs.pack_refs()
-
-        except Exception as e:
-            print(f"Warning: Error updating references during undo: {str(e)}")
-
-        return prev_commit_id
+        if self.repo.refs[self.branch] != self.undo_stack[-1].encode("utf-8"):
+            raise RuntimeError("The checkpoint branch changed before undo")
+        return self.checkout(self.undo_stack[-2], restore_game=True)
 
     def get_policy(self, commit_id: str) -> Optional[str]:
         """Get the policy associated with a commit"""
@@ -588,7 +450,7 @@ class FactorioMCPRepository:
             commit = self.repo.object_store[commit_id]
             tree = self.repo.object_store[commit.tree]
 
-            for name, entry in tree.items():
+            for name, _, _ in tree.items():
                 files.append(name.decode("utf-8"))
         except Exception as e:
             print(f"Error listing files in commit: {str(e)}")

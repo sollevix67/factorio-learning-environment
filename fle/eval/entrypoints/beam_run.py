@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import concurrent.futures
 import os
+from pathlib import Path
 from typing import List, Tuple
 
 from fle.commons.cluster_ips import get_local_container_ips
@@ -9,7 +10,7 @@ from dotenv import load_dotenv
 
 from fle.agents.formatters import RecursiveFormatter
 from fle.agents.llm.api_factory import APIFactory
-from fle.commons.db_client import DBClient
+from fle.commons.db_client import create_db_client
 from fle.commons.models import GameState
 from fle.env import FactorioInstance
 
@@ -97,8 +98,9 @@ This response indicates that an error has occurred at line 10, and that all prec
 This response indicates that `print(get_entities())` was called at line 78 to get state of the entities on the map. There are four stone furnaces, two of which are working and two of which have no ingredients to smelt. Non-working entities can be determined by checking the `warnings` and `status` fields.
 """
 
-with open("../MANUAL_short.md", "r") as f:
-    MANUAL = f.read()
+MANUAL = (
+    Path(__file__).resolve().parents[1] / "algorithms" / "beam" / "MANUAL_short.md"
+).read_text(encoding="utf-8")
 
 HISTORY_SUMMARIZATION_INSTRUCTIONS = f"""
 {MANUAL}
@@ -118,15 +120,12 @@ Write in markdown. Do NOT include any code snippets in your response.
 
 
 async def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--resume-version", type=int, help="Version to resume from")
+    resume_version = parser.parse_args().resume_version
+
     try:
-        db_client = DBClient(
-            max_conversation_length=40,
-            host=os.getenv("SKILLS_DB_HOST"),
-            port=os.getenv("SKILLS_DB_PORT"),
-            dbname=os.getenv("SKILLS_DB_NAME"),
-            user=os.getenv("SKILLS_DB_USER"),
-            password=os.getenv("SKILLS_DB_PASSWORD"),
-        )
+        db_client = await create_db_client(max_conversation_length=40)
     except Exception:
         print(
             "\033[91mError connecting to the database. Please check your credentials and try again.\033[91m"
@@ -144,6 +143,8 @@ async def main():
         )
         return
     instances = instances[-4:]
+    if len(instances) < 4:
+        raise ValueError("Beam search requires four Factorio instances.")
     API_SCHEMA = instances[0].get_system_prompt()
     prompt = (
         SYSTEM_PROMPT
@@ -157,13 +158,12 @@ async def main():
     )
     initial_state = GameState.from_instance(instances[0])
 
-    # Add argument parsing for version
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--resume-version", type=int, help="Version to resume from")
-    resume_version = 453  # args.resume_version
-
-    # Get version to use
-    # Get version to use
+    models = [
+        "gpt-4o",
+        "deepseek-chat",
+        "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        "gpt-4-turbo",
+    ]
     if resume_version is not None:
         version_to_use = resume_version
         if not await db_client.version_exists(version_to_use):
@@ -184,18 +184,15 @@ async def main():
                 "All beam head depths must be the same in order to resume."
             )
 
-        current_depth = depth
+        current_depth = depth + 1
+        metadata = await db_client.get_version_metadata(version_to_use)
+        models = [metadata["model"]]
     else:
         version_to_use = await db_client.get_largest_version() + 1
         resume_heads = None
         current_depth = 0
 
-    for model in [
-        "gpt-4o",
-        "deepseek-chat",
-        "meta-llama/Llama-3.3-70B-Instruct-Turbo",
-        "gpt-4-turbo",
-    ]:  # [ 'gpt-4o', 'claude-3-5-sonnet-20241022', 'gpt-4o-mini']:#['gemini-2.0-flash-exp']: #['gpt-4o-mini']:#['deepseek-chat']:#['gemini-2.0-flash-exp']: #['meta-llama/Llama-3.3-70B-Instruct-Turbo']:#['gemini-2.0-flash-exp']:#['gpt-4o']:#['claude-3-5-sonnet-20241022']:
+    for model_index, model in enumerate(models):
         config = ParallelBeamConfig(
             beam_width=4,  # 4 parallel groups = beam width of 4
             expansion_factor=1,  # Generate 4 candidates per position
@@ -226,7 +223,7 @@ async def main():
             db_client=db_client,
             api_factory=api_factory,
             config=config,
-            version=version_to_use,
+            version=version_to_use + model_index,
             version_description=f"model:{model}\ntype:beam",
             current_depth=current_depth,
             formatter=formatter,
@@ -235,7 +232,7 @@ async def main():
             resume_heads=resume_heads,
         )
 
-        if resume_version:
+        if resume_version is not None:
             await parallel_beam._verify_version_compatibility()
 
         # Run search
@@ -243,5 +240,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.get_event_loop().set_debug(True)
-    asyncio.run(main())
+    asyncio.run(main(), debug=True)

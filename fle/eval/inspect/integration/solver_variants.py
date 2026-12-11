@@ -35,7 +35,6 @@ from inspect_ai.model import (
 )
 from inspect_ai.util import store_as
 
-from fle.env.gym_env.environment import FactorioGymEnv
 from fle.env.gym_env.action import Action
 from fle.env.gym_env.observation import Observation
 from fle.env.gym_env.observation_formatter import TreeObservationFormatter
@@ -48,6 +47,8 @@ from fle.eval.inspect.integration.simple_server_pool import (
 )
 from fle.eval.inspect.integration.solver import (
     InvalidPolicyError,
+    openrouter_generation_options,
+    call_factorio,
     parse_policy,
     should_record_intermediate_score,
 )
@@ -62,7 +63,6 @@ from fle.eval.inspect.integration.solver_utils import (
     log_latency_summary,
     get_base_system_prompt,
 )
-from fle.env.tools.agent.sleep.client import Sleep
 
 import importlib.resources
 import gymnasium as gym
@@ -174,20 +174,13 @@ async def _base_solver_loop(
 
         # Get server allocation
         pool = await get_simple_server_pool()
-        allocation = await pool.get_server_allocation()
-        run_idx = allocation.run_idx
-        if allocation.api_key:
-            logger.warning(
-                f"📡 Allocated server factorio_{run_idx} with API key index {allocation.api_key_index}"
-            )
-        else:
-            logger.warning(f"📡 Allocated server factorio_{run_idx}")
+        run_idx = await pool.get_run_idx()
 
         # Create gym environment
-        gym_env: FactorioGymEnv = gym.make(
-            gym_env_id, disable_env_checker=True, run_idx=run_idx
+        gym_env = await call_factorio(
+            gym.make, gym_env_id, disable_env_checker=True, run_idx=run_idx
         )
-        gym_env.reset()
+        await call_factorio(gym_env.reset)
 
         logger.info("Connected to Factorio server")
 
@@ -245,17 +238,16 @@ Now begin building your factory step by step."""
 
         for step in range(trajectory_length):
             step_start = time.time()
-            Sleep.reset_step_sleep_duration()
 
             try:
                 try:
-                    gym_env.background_step()
+                    await call_factorio(gym_env.background_step)
                 except Exception as ee:
                     logger.warning(f"Environment error: Clearing enemies: {ee}")
                     raise Exception(f"Clearing enemies: {ee}") from ee
 
                 # Get current observation
-                observation: Observation = gym_env.get_observation()
+                observation: Observation = await call_factorio(gym_env.get_observation)
                 obs_formatted = TreeObservationFormatter(
                     include_research=False,
                     include_flows=False,
@@ -342,12 +334,7 @@ Progress: {(step / trajectory_length) * 100:.1f}% of trajectory complete
                     "cache": CachePolicy(per_epoch=False),
                 }
                 _model = get_model()
-                # Safely access model name - handle cases where get_model() returns unexpected types
-                model_name_str = (
-                    getattr(_model, "name", "") if hasattr(_model, "name") else ""
-                )
-                if model_name_str and "openrouter" in model_name_str:
-                    generation_config["transforms"] = ["middle-out"]
+                generation_config.update(openrouter_generation_options(_model))
 
                 inference_start = time.time()
                 output = await _model.generate(
@@ -383,7 +370,9 @@ Progress: {(step / trajectory_length) * 100:.1f}% of trajectory complete
                 # Execute action
                 action = Action(agent_idx=0, code=program.code)
                 env_start = time.time()
-                obs, reward, terminated, truncated, info = gym_env.step(action)
+                obs, reward, terminated, truncated, info = await call_factorio(
+                    gym_env.step, action
+                )
                 env_time = time.time() - env_start
                 env_execution_latencies.append(env_time)
 
@@ -391,7 +380,7 @@ Progress: {(step / trajectory_length) * 100:.1f}% of trajectory complete
                 if policy_time:
                     policy_execution_latencies.append(float(policy_time))
 
-                step_sleep_duration = Sleep.get_step_sleep_duration()
+                step_sleep_duration = info.get("sleep_duration", 0.0)
                 sleep_durations.append(step_sleep_duration)
 
                 logger.info(
@@ -441,7 +430,9 @@ Progress: {(step / trajectory_length) * 100:.1f}% of trajectory complete
 
                 # Record game ticks and calculate cost
                 try:
-                    current_ticks = gym_env.instance.get_elapsed_ticks()
+                    current_ticks = await call_factorio(
+                        gym_env.instance.get_elapsed_ticks
+                    )
                     previous_ticks = game_ticks[-1] if game_ticks else 0
                     ticks_cost = current_ticks - previous_ticks
                     game_ticks.append(current_ticks)
@@ -874,20 +865,13 @@ def factorio_fat_hud_solver():
 
             # Get server allocation
             pool = await get_simple_server_pool()
-            allocation = await pool.get_server_allocation()
-            run_idx = allocation.run_idx
-            if allocation.api_key:
-                logger.warning(
-                    f"📡 Allocated server factorio_{run_idx} with API key index {allocation.api_key_index}"
-                )
-            else:
-                logger.warning(f"📡 Allocated server factorio_{run_idx}")
+            run_idx = await pool.get_run_idx()
 
             # Create gym environment
-            gym_env: FactorioGymEnv = gym.make(
-                gym_env_id, disable_env_checker=True, run_idx=run_idx
+            gym_env = await call_factorio(
+                gym.make, gym_env_id, disable_env_checker=True, run_idx=run_idx
             )
-            gym_env.reset()
+            await call_factorio(gym_env.reset)
 
             logger.info("Connected to Factorio server")
 
@@ -959,17 +943,18 @@ Now begin building your factory step by step."""
 
             for step in range(trajectory_length):
                 step_start = time.time()
-                Sleep.reset_step_sleep_duration()
 
                 try:
                     try:
-                        gym_env.background_step()
+                        await call_factorio(gym_env.background_step)
                     except Exception as ee:
                         logger.warning(f"Environment error: Clearing enemies: {ee}")
                         raise Exception(f"Clearing enemies: {ee}") from ee
 
                     # Get current observation
-                    observation: Observation = gym_env.get_observation()
+                    observation: Observation = await call_factorio(
+                        gym_env.get_observation
+                    )
                     obs_formatted = TreeObservationFormatter(
                         include_research=False,
                         include_flows=False,
@@ -1043,12 +1028,7 @@ Now begin building your factory step by step."""
                         "cache": CachePolicy(per_epoch=False),
                     }
                     _model = get_model()
-                    # Safely access model name - handle cases where get_model() returns unexpected types
-                    model_name_str = (
-                        getattr(_model, "name", "") if hasattr(_model, "name") else ""
-                    )
-                    if model_name_str and "openrouter" in model_name_str:
-                        generation_config["transforms"] = ["middle-out"]
+                    generation_config.update(openrouter_generation_options(_model))
 
                     inference_start = time.time()
                     output = await _model.generate(
@@ -1080,7 +1060,9 @@ Now begin building your factory step by step."""
                     # Execute action
                     action = Action(agent_idx=0, code=program.code)
                     env_start = time.time()
-                    obs, reward, terminated, truncated, info = gym_env.step(action)
+                    obs, reward, terminated, truncated, info = await call_factorio(
+                        gym_env.step, action
+                    )
                     env_time = time.time() - env_start
                     env_execution_latencies.append(env_time)
 
@@ -1088,7 +1070,7 @@ Now begin building your factory step by step."""
                     if policy_time:
                         policy_execution_latencies.append(float(policy_time))
 
-                    step_sleep_duration = Sleep.get_step_sleep_duration()
+                    step_sleep_duration = info.get("sleep_duration", 0.0)
                     sleep_durations.append(step_sleep_duration)
 
                     logger.info(
@@ -1109,7 +1091,9 @@ Now begin building your factory step by step."""
 
                     # Record game ticks
                     try:
-                        current_ticks = gym_env.instance.get_elapsed_ticks()
+                        current_ticks = await call_factorio(
+                            gym_env.instance.get_elapsed_ticks
+                        )
                         game_ticks.append(current_ticks)
                     except Exception:
                         game_ticks.append(0)
@@ -1391,15 +1375,13 @@ def factorio_reasoning_only_solver():
 
             # Get server allocation
             pool = await get_simple_server_pool()
-            allocation = await pool.get_server_allocation()
-            run_idx = allocation.run_idx
-            logger.warning(f"📡 Allocated server factorio_{run_idx}")
+            run_idx = await pool.get_run_idx()
 
             # Create gym environment
-            gym_env: FactorioGymEnv = gym.make(
-                gym_env_id, disable_env_checker=True, run_idx=run_idx
+            gym_env = await call_factorio(
+                gym.make, gym_env_id, disable_env_checker=True, run_idx=run_idx
             )
-            gym_env.reset()
+            await call_factorio(gym_env.reset)
 
             logger.info("Connected to Factorio server")
 
@@ -1455,13 +1437,14 @@ Now begin building your factory step by step."""
 
             for step in range(trajectory_length):
                 step_start = time.time()
-                Sleep.reset_step_sleep_duration()
 
                 try:
-                    gym_env.background_step()
+                    await call_factorio(gym_env.background_step)
 
                     # Get current observation
-                    observation: Observation = gym_env.get_observation()
+                    observation: Observation = await call_factorio(
+                        gym_env.get_observation
+                    )
                     obs_formatted = TreeObservationFormatter(
                         include_research=False,
                         include_flows=False,
@@ -1502,12 +1485,7 @@ Analyze the current state and write a Python program using the FLE API to expand
                         "cache": CachePolicy(per_epoch=False),
                     }
                     _model = get_model()
-                    # Safely access model name - handle cases where get_model() returns unexpected types
-                    model_name_str = (
-                        getattr(_model, "name", "") if hasattr(_model, "name") else ""
-                    )
-                    if model_name_str and "openrouter" in model_name_str:
-                        generation_config["transforms"] = ["middle-out"]
+                    generation_config.update(openrouter_generation_options(_model))
 
                     inference_start = time.time()
                     output = await _model.generate(
@@ -1539,7 +1517,9 @@ Analyze the current state and write a Python program using the FLE API to expand
                     # Execute action
                     action = Action(agent_idx=0, code=program.code)
                     env_start = time.time()
-                    obs, reward, terminated, truncated, info = gym_env.step(action)
+                    obs, reward, terminated, truncated, info = await call_factorio(
+                        gym_env.step, action
+                    )
                     env_time = time.time() - env_start
                     env_execution_latencies.append(env_time)
 
@@ -1547,7 +1527,7 @@ Analyze the current state and write a Python program using the FLE API to expand
                     if policy_time:
                         policy_execution_latencies.append(float(policy_time))
 
-                    step_sleep_duration = Sleep.get_step_sleep_duration()
+                    step_sleep_duration = info.get("sleep_duration", 0.0)
                     sleep_durations.append(step_sleep_duration)
 
                     # Get program output
@@ -1591,7 +1571,9 @@ Analyze the current state and write a Python program using the FLE API to expand
 
                     # Record game ticks and calculate cost
                     try:
-                        current_ticks = gym_env.instance.get_elapsed_ticks()
+                        current_ticks = await call_factorio(
+                            gym_env.instance.get_elapsed_ticks
+                        )
                         previous_ticks = game_ticks[-1] if game_ticks else 0
                         ticks_cost = current_ticks - previous_ticks
                         game_ticks.append(current_ticks)
@@ -1929,15 +1911,13 @@ def factorio_pruned_gamestate_solver():
 
             # Get server allocation
             pool = await get_simple_server_pool()
-            allocation = await pool.get_server_allocation()
-            run_idx = allocation.run_idx
-            logger.warning(f"📡 Allocated server factorio_{run_idx}")
+            run_idx = await pool.get_run_idx()
 
             # Create gym environment
-            gym_env: FactorioGymEnv = gym.make(
-                gym_env_id, disable_env_checker=True, run_idx=run_idx
+            gym_env = await call_factorio(
+                gym.make, gym_env_id, disable_env_checker=True, run_idx=run_idx
             )
-            gym_env.reset()
+            await call_factorio(gym_env.reset)
 
             logger.info("Connected to Factorio server")
 
@@ -1993,13 +1973,14 @@ Now begin building your factory step by step."""
 
             for step in range(trajectory_length):
                 step_start = time.time()
-                Sleep.reset_step_sleep_duration()
 
                 try:
-                    gym_env.background_step()
+                    await call_factorio(gym_env.background_step)
 
                     # Get current observation
-                    observation: Observation = gym_env.get_observation()
+                    observation: Observation = await call_factorio(
+                        gym_env.get_observation
+                    )
                     obs_formatted = TreeObservationFormatter(
                         include_research=False,
                         include_flows=False,
@@ -2032,12 +2013,7 @@ Analyze the current state and write a Python program using the FLE API to expand
                         "cache": CachePolicy(per_epoch=False),
                     }
                     _model = get_model()
-                    # Safely access model name - handle cases where get_model() returns unexpected types
-                    model_name_str = (
-                        getattr(_model, "name", "") if hasattr(_model, "name") else ""
-                    )
-                    if model_name_str and "openrouter" in model_name_str:
-                        generation_config["transforms"] = ["middle-out"]
+                    generation_config.update(openrouter_generation_options(_model))
 
                     inference_start = time.time()
                     output = await _model.generate(
@@ -2068,7 +2044,9 @@ Analyze the current state and write a Python program using the FLE API to expand
                     # Execute action
                     action = Action(agent_idx=0, code=program.code)
                     env_start = time.time()
-                    obs, reward, terminated, truncated, info = gym_env.step(action)
+                    obs, reward, terminated, truncated, info = await call_factorio(
+                        gym_env.step, action
+                    )
                     env_time = time.time() - env_start
                     env_execution_latencies.append(env_time)
 
@@ -2076,7 +2054,7 @@ Analyze the current state and write a Python program using the FLE API to expand
                     if policy_time:
                         policy_execution_latencies.append(float(policy_time))
 
-                    step_sleep_duration = Sleep.get_step_sleep_duration()
+                    step_sleep_duration = info.get("sleep_duration", 0.0)
                     sleep_durations.append(step_sleep_duration)
 
                     # Get program output
@@ -2120,7 +2098,9 @@ Analyze the current state and write a Python program using the FLE API to expand
 
                     # Record game ticks and calculate cost
                     try:
-                        current_ticks = gym_env.instance.get_elapsed_ticks()
+                        current_ticks = await call_factorio(
+                            gym_env.instance.get_elapsed_ticks
+                        )
                         previous_ticks = game_ticks[-1] if game_ticks else 0
                         ticks_cost = current_ticks - previous_ticks
                         game_ticks.append(current_ticks)
@@ -2418,15 +2398,13 @@ def factorio_condensed_prompt_latest_image_solver():
 
             # Get server allocation
             pool = await get_simple_server_pool()
-            allocation = await pool.get_server_allocation()
-            run_idx = allocation.run_idx
-            logger.warning(f"📡 Allocated server factorio_{run_idx}")
+            run_idx = await pool.get_run_idx()
 
             # Create gym environment
-            gym_env: FactorioGymEnv = gym.make(
-                gym_env_id, disable_env_checker=True, run_idx=run_idx
+            gym_env = await call_factorio(
+                gym.make, gym_env_id, disable_env_checker=True, run_idx=run_idx
             )
-            gym_env.reset()
+            await call_factorio(gym_env.reset)
 
             logger.info("Connected to Factorio server")
 
@@ -2474,13 +2452,14 @@ def factorio_condensed_prompt_latest_image_solver():
 
             for step in range(trajectory_length):
                 step_start = time.time()
-                Sleep.reset_step_sleep_duration()
 
                 try:
-                    gym_env.background_step()
+                    await call_factorio(gym_env.background_step)
 
                     # Get current observation
-                    observation: Observation = gym_env.get_observation()
+                    observation: Observation = await call_factorio(
+                        gym_env.get_observation
+                    )
                     obs_formatted = TreeObservationFormatter(
                         include_research=False,
                         include_flows=False,
@@ -2509,12 +2488,7 @@ Analyze the current state and write a Python program using the FLE API to expand
                         "cache": CachePolicy(per_epoch=False),
                     }
                     _model = get_model()
-                    # Safely access model name - handle cases where get_model() returns unexpected types
-                    model_name_str = (
-                        getattr(_model, "name", "") if hasattr(_model, "name") else ""
-                    )
-                    if model_name_str and "openrouter" in model_name_str:
-                        generation_config["transforms"] = ["middle-out"]
+                    generation_config.update(openrouter_generation_options(_model))
 
                     inference_start = time.time()
                     output = await _model.generate(
@@ -2545,7 +2519,9 @@ Analyze the current state and write a Python program using the FLE API to expand
                     # Execute action
                     action = Action(agent_idx=0, code=program.code)
                     env_start = time.time()
-                    obs, reward, terminated, truncated, info = gym_env.step(action)
+                    obs, reward, terminated, truncated, info = await call_factorio(
+                        gym_env.step, action
+                    )
                     env_time = time.time() - env_start
                     env_execution_latencies.append(env_time)
 
@@ -2553,7 +2529,7 @@ Analyze the current state and write a Python program using the FLE API to expand
                     if policy_time:
                         policy_execution_latencies.append(float(policy_time))
 
-                    step_sleep_duration = Sleep.get_step_sleep_duration()
+                    step_sleep_duration = info.get("sleep_duration", 0.0)
                     sleep_durations.append(step_sleep_duration)
 
                     # Get program output
@@ -2597,7 +2573,9 @@ Analyze the current state and write a Python program using the FLE API to expand
 
                     # Record game ticks and calculate cost
                     try:
-                        current_ticks = gym_env.instance.get_elapsed_ticks()
+                        current_ticks = await call_factorio(
+                            gym_env.instance.get_elapsed_ticks
+                        )
                         previous_ticks = game_ticks[-1] if game_ticks else 0
                         ticks_cost = current_ticks - previous_ticks
                         game_ticks.append(current_ticks)
@@ -2841,15 +2819,13 @@ def factorio_condensed_prompt_solver():
 
             # Get server allocation
             pool = await get_simple_server_pool()
-            allocation = await pool.get_server_allocation()
-            run_idx = allocation.run_idx
-            logger.warning(f"📡 Allocated server factorio_{run_idx}")
+            run_idx = await pool.get_run_idx()
 
             # Create gym environment
-            gym_env: FactorioGymEnv = gym.make(
-                gym_env_id, disable_env_checker=True, run_idx=run_idx
+            gym_env = await call_factorio(
+                gym.make, gym_env_id, disable_env_checker=True, run_idx=run_idx
             )
-            gym_env.reset()
+            await call_factorio(gym_env.reset)
 
             logger.info("Connected to Factorio server")
 
@@ -2897,13 +2873,14 @@ def factorio_condensed_prompt_solver():
 
             for step in range(trajectory_length):
                 step_start = time.time()
-                Sleep.reset_step_sleep_duration()
 
                 try:
-                    gym_env.background_step()
+                    await call_factorio(gym_env.background_step)
 
                     # Get current observation
-                    observation: Observation = gym_env.get_observation()
+                    observation: Observation = await call_factorio(
+                        gym_env.get_observation
+                    )
                     obs_formatted = TreeObservationFormatter(
                         include_research=False,
                         include_flows=False,
@@ -2932,12 +2909,7 @@ Analyze the current state and write a Python program using the FLE API to expand
                         "cache": CachePolicy(per_epoch=False),
                     }
                     _model = get_model()
-                    # Safely access model name - handle cases where get_model() returns unexpected types
-                    model_name_str = (
-                        getattr(_model, "name", "") if hasattr(_model, "name") else ""
-                    )
-                    if model_name_str and "openrouter" in model_name_str:
-                        generation_config["transforms"] = ["middle-out"]
+                    generation_config.update(openrouter_generation_options(_model))
 
                     inference_start = time.time()
                     output = await _model.generate(
@@ -2968,7 +2940,9 @@ Analyze the current state and write a Python program using the FLE API to expand
                     # Execute action
                     action = Action(agent_idx=0, code=program.code)
                     env_start = time.time()
-                    obs, reward, terminated, truncated, info = gym_env.step(action)
+                    obs, reward, terminated, truncated, info = await call_factorio(
+                        gym_env.step, action
+                    )
                     env_time = time.time() - env_start
                     env_execution_latencies.append(env_time)
 
@@ -2976,7 +2950,7 @@ Analyze the current state and write a Python program using the FLE API to expand
                     if policy_time:
                         policy_execution_latencies.append(float(policy_time))
 
-                    step_sleep_duration = Sleep.get_step_sleep_duration()
+                    step_sleep_duration = info.get("sleep_duration", 0.0)
                     sleep_durations.append(step_sleep_duration)
 
                     # Get program output
@@ -3020,7 +2994,9 @@ Analyze the current state and write a Python program using the FLE API to expand
 
                     # Record game ticks and calculate cost
                     try:
-                        current_ticks = gym_env.instance.get_elapsed_ticks()
+                        current_ticks = await call_factorio(
+                            gym_env.instance.get_elapsed_ticks
+                        )
                         previous_ticks = game_ticks[-1] if game_ticks else 0
                         ticks_cost = current_ticks - previous_ticks
                         game_ticks.append(current_ticks)

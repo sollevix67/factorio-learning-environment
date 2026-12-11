@@ -8,6 +8,8 @@ from typing import Dict, List, Any
 from huggingface_hub import HfApi
 from dotenv import load_dotenv
 
+from data.vqa.utils import get_dataset_dir, get_split_name
+
 load_dotenv()
 
 
@@ -23,13 +25,7 @@ def load_jsonl(file_path: Path) -> List[Dict[str, Any]]:
 
 def get_task_type(filename: str) -> str:
     """Extract task type from filename."""
-    name = filename.replace(".jsonl", "")
-
-    # Remove date suffix
-    if "_2025-" in name:
-        name = name.split("_2025-")[0]
-    elif "_mc_2025-" in name:
-        name = name.split("_mc_2025-")[0]
+    name = get_split_name(filename)
 
     # Categorize into main types
     if "terrain" in name:
@@ -59,7 +55,7 @@ def generate_dataset_card(dataset_dir: Path) -> str:
     # Collect statistics and examples
     stats = {
         "total_samples": 0,
-        "splits": {},
+        "splits": defaultdict(int),
         "task_types": defaultdict(int),
         "question_types": defaultdict(int),
     }
@@ -67,7 +63,7 @@ def generate_dataset_card(dataset_dir: Path) -> str:
     examples = {}
 
     for jsonl_file in sorted(jsonl_files):
-        split_name = jsonl_file.stem
+        split_name = get_split_name(jsonl_file.name)
         data = load_jsonl(jsonl_file)
 
         if not data:
@@ -75,7 +71,7 @@ def generate_dataset_card(dataset_dir: Path) -> str:
 
         # Collect stats
         stats["total_samples"] += len(data)
-        stats["splits"][split_name] = len(data)
+        stats["splits"][split_name] += len(data)
 
         # Get task type
         task_type = get_task_type(jsonl_file.name)
@@ -88,7 +84,7 @@ def generate_dataset_card(dataset_dir: Path) -> str:
 
         # Store first example
         if data:
-            examples[split_name] = data[0]
+            examples.setdefault(split_name, data[0])
 
     # Generate the dataset card with YAML frontmatter
     card = f"""---
@@ -148,7 +144,7 @@ This dataset contains visual question-answering pairs for the Factorio Learning 
 
 ### Data Splits
 
-Each JSONL file represents a different split focused on specific task types:
+Each split groups the JSONL batches produced for one task:
 
 | Split Name | Samples | Description |
 |------------|---------|-------------|
@@ -302,9 +298,7 @@ If you use this dataset, please cite:
 
 def main():
     """Generate dataset card and upload to HuggingFace."""
-    dataset_dir = Path(
-        "/Users/jackhopkins/PycharmProjects/PaperclipMaximiser/data/vqa/dataset"
-    )
+    dataset_dir = get_dataset_dir()
 
     # Generate dataset card
     print("Generating dataset card...")

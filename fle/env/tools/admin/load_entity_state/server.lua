@@ -147,6 +147,14 @@ storage.actions.load_entity_state = function(player, stored_json_data)
 
         -- game.print("Processing entity: " .. entity.name .. " (type: " .. entity_type .. ")")
 
+        -- A recipe enables the input inventory and determines the fluid connections.
+        if state.recipe and (entity_type == "assembling-machine" or entity_type == "rocket-silo") then
+            local recipe_name = unquote_string(state.recipe.name)
+            if prototypes.recipe[recipe_name] then
+                entity.set_recipe(recipe_name)
+            end
+        end
+
         -- Restore inventories based on entity type
         for inv_name, contents in pairs(state.inventories or {}) do
             local inventory = nil
@@ -166,6 +174,10 @@ storage.actions.load_entity_state = function(player, stored_json_data)
                 inventory = entity.get_inventory(defines.inventory.turret_ammo)
             elseif inv_name == "lab_input" and entity_type == "lab" then
                 inventory = entity.get_inventory(defines.inventory.lab_input)
+            elseif inv_name == "lab_modules" and entity_type == "lab" then
+                inventory = entity.get_inventory(defines.inventory.lab_modules)
+            elseif inv_name == "crafter_modules" and (entity_type == "furnace" or entity_type == "assembling-machine" or entity_type == "rocket-silo") then
+                inventory = entity.get_inventory(defines.inventory.crafter_modules)
             end
 
             if inventory then
@@ -195,6 +207,8 @@ storage.actions.load_entity_state = function(player, stored_json_data)
         if state.burner and entity.burner then
             if state.burner.currently_burning then
                 local burning_name = unquote_string(state.burner.currently_burning)
+                -- Legacy snapshots recorded Factorio's description of the item prototype.
+                burning_name = burning_name:match("^%[LuaItemPrototype: (.+) %([^()]+%)%]$") or burning_name
                 if prototypes.item[burning_name] then  -- Verify burning item exists
                     entity.burner.currently_burning = prototypes.item[burning_name]
                     entity.burner.remaining_burning_fuel = tonumber(state.burner.remaining_burning_fuel)
@@ -205,25 +219,16 @@ storage.actions.load_entity_state = function(player, stored_json_data)
             end
         end
 
-        -- Restore recipe - only for entities that can have recipes
-        if state.recipe then
-            -- Only try to set recipe on appropriate entity types
-            if (entity.type == "assembling-machine" or
-                entity.type == "furnace" or
-                entity.type == "rocket-silo") and
-               entity.get_recipe then  -- Double check entity supports recipes
-
-                local recipe_name = unquote_string(state.recipe.name)
-                if prototypes.recipe[recipe_name] then
-                    -- game.print("Setting recipe " .. recipe_name .. " on " .. entity.name)
-                    pcall(function()
-                        entity.set_recipe(recipe_name)
-                    end)
-                else
-                    -- game.print("Warning: Unknown recipe " .. recipe_name)
-                end
-            else
-                -- game.print("Warning: Skipping recipe for incompatible entity type: " .. entity.type)
+        -- Older snapshots can store the indexes as JSON object keys.
+        for index, fluid in pairs(state.fluid_box or {}) do
+            local slot = tonumber(index)
+            local name = unquote_string(fluid.name)
+            if slot and slot >= 1 and slot <= #entity.fluidbox and prototypes.fluid[name] then
+                entity.fluidbox[slot] = {
+                    name = name,
+                    amount = tonumber(fluid.amount),
+                    temperature = tonumber(fluid.temperature),
+                }
             end
         end
 

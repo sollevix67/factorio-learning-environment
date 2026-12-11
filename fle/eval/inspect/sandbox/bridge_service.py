@@ -61,7 +61,6 @@ class UnixHTTPServer(HTTPServer):
 
 _gym_env = None
 _instance = None
-_game_states = []  # Rolling list for error recovery
 
 
 def _wait_for_rcon(host="localhost", port=27015, timeout=180):
@@ -125,7 +124,9 @@ def _init_environment():
 
     task.setup(_instance)
 
-    _gym_env = FactorioGymEnv(instance=_instance, task=task, enable_vision=True)
+    _gym_env = FactorioGymEnv(
+        instance=_instance, task=task, enable_vision=False, capture_game_state=False
+    )
     _gym_env.reset()
 
     logger.info("Environment ready (env_id=%s)", env_id)
@@ -202,20 +203,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self._send_json({"status": "ok" if ready else "initialising"})
 
     def _handle_observe(self):
-        try:
-            obs = _gym_env.get_observation()
-        except Exception as e:
-            # If vision rendering fails (e.g. no sprites), retry with vision disabled
-            if _gym_env.enable_vision:
-                logger.warning(
-                    "get_observation() failed with vision enabled (%s), retrying without vision",
-                    e,
-                )
-                _gym_env.enable_vision = False
-                obs = _gym_env.get_observation()
-            else:
-                raise
-        obs_dict = obs.to_dict()
+        obs_dict = _gym_env.get_observation().to_dict()
         # Strip bulky map_image from observation to reduce payload;
         # the solver doesn't use it through the bridge (uses /screenshot instead).
         obs_dict.pop("map_image", None)
@@ -270,14 +258,6 @@ class BridgeHandler(BaseHTTPRequestHandler):
         obs, reward, terminated, truncated, info = _gym_env.step(action)
         _gym_env.background_step()
 
-        # Capture game state for rollback
-        output_game_state = info.get("output_game_state")
-        game_state_raw = output_game_state.to_raw() if output_game_state else None
-        _game_states.append(output_game_state)
-        # Keep last 5 states
-        if len(_game_states) > 5:
-            _game_states.pop(0)
-
         # Format flows
         flow = obs.get("flows", {})
         flows_formatted = TreeObservationFormatter.format_flows_compact(flow)
@@ -290,12 +270,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
             "production_score": info.get("production_score", 0),
             "automated_production_score": info.get("automated_production_score", 0),
             "policy_execution_time": info.get("policy_execution_time", 0),
+            "sleep_duration": info.get("sleep_duration", 0.0),
             "error_occurred": info.get("error_occurred", False),
             "flows": flow,
             "flows_formatted": flows_formatted,
             "score": obs.get("score", 0),
             "ticks": info.get("ticks", 0),
-            "game_state_raw": game_state_raw,
         }
 
         self._send_json(result)
@@ -318,7 +298,6 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
         _gym_env.reset(options={"game_state": game_state})
 
-        _game_states.clear()
         self._send_json({"status": "ok", "task_key": _gym_env.task.task_key})
 
     def _handle_screenshot(self):

@@ -146,7 +146,7 @@ All environments follow the standard gym interface:
 The observation space includes:
 
 - `raw_text`: Output from the last action
-- `entities`: List of entities on the map
+- `entities`: List of dictionaries with prototype-specific fields
 - `inventory`: Current inventory state
 - `research`: Research progress and technologies
 - `game_info`: Game state (tick, time, speed)
@@ -158,9 +158,11 @@ The observation space includes:
 
 ### Methods
 
-- `reset(options: Dict[str, Any], seed: Optional[int] = None) -> Dict[str, Any]`
+- `reset(options: Dict[str, Any], seed: Optional[int] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]`
 - `step(action: Dict[str, Any]) -> Tuple[Dict[str, Any], float, bool, bool, Dict[str, Any]]`
 - `close() -> None`
+
+The `step` info dictionary includes `sleep_duration`, the total wall-clock time spent in the agent's `sleep()` calls during that step.
 
 ## Task Definitions
 

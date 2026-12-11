@@ -56,6 +56,8 @@ fle cluster start -n 1
 fle inspect-eval --env-id iron_ore_throughput --max-connections 1
 ```
 
+For Anthropic models, set `ANTHROPIC_API_KEY` for each Inspect process. Parallel samples within a process share that key.
+
 ## Environment
 
 FLE is an agent evaluation environment built on the game of Factorio, a popular resource management simulation game.

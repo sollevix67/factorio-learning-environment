@@ -48,12 +48,10 @@ def test_inventory_observation(instance):
     observation, reward, terminated, truncated, info = env.step(action)
 
     # Verify chest in observation
-    chest_entities = [e for e in observation["entities"] if "iron-chest" in e]
+    assert env.observation_space.contains(observation)
+    chest_entities = [e for e in observation["entities"] if e["name"] == "iron-chest"]
     assert len(chest_entities) == 1
-    # Verify the chest string representation contains the expected information
-    chest_str = chest_entities[0]
-    assert "iron-chest" in chest_str
-    assert "x=2.5, y=2.5" in chest_str
+    assert chest_entities[0]["position"] == Position(x=2.5, y=2.5)
 
 
 def test_entity_placement_observation(instance):
@@ -81,13 +79,12 @@ def test_entity_placement_observation(instance):
     observation, reward, terminated, truncated, info = env.step(action)
 
     # Verify furnace in observation
-    furnace_entities = [e for e in observation["entities"] if "stone-furnace" in e]
+    assert env.observation_space.contains(observation)
+    furnace_entities = [e for e in observation["entities"] if e["name"] == "stone-furnace"]
     assert len(furnace_entities) == 1
-    furnace_str = furnace_entities[0]
-    # Verify the furnace string representation contains the expected information
-    assert "stone-furnace" in furnace_str
-    assert "x=3.0, y=3.0" in furnace_str
-    assert "Direction.UP" in furnace_str
+    furnace = furnace_entities[0]
+    assert furnace["position"] == Position(x=3.0, y=3.0)
+    assert furnace["direction"] == Direction.UP
 
 
 def test_research_observation(instance):

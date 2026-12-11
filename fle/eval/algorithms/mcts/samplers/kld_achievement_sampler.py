@@ -1,5 +1,8 @@
+import json
 import math
+import sqlite3
 from collections import Counter
+from contextlib import closing
 from typing import Dict, Optional, Tuple, List
 
 import numpy as np
@@ -75,6 +78,8 @@ class KLDiversityAchievementSampler(DBSampler):
             Counter of achievement key-value pairs
         """
         frequencies = Counter()
+        if isinstance(achievements_json, str):
+            achievements_json = json.loads(achievements_json)
         if not achievements_json:
             return frequencies
 
@@ -147,16 +152,23 @@ class KLDiversityAchievementSampler(DBSampler):
         """
         try:
             with self.db_client.get_connection() as conn:
-                with conn.cursor(cursor_factory=DictCursor) as cur:
+                if isinstance(conn, sqlite3.Connection):
+                    conn.row_factory = sqlite3.Row
+                    cursor = conn.cursor()
+                    parameter = "?"
+                else:
+                    cursor = conn.cursor(cursor_factory=DictCursor)
+                    parameter = "%s"
+                with closing(cursor) as cur:
                     # Fetch recent programs with achievements
                     cur.execute(
-                        """
+                        f"""
                             SELECT id, achievements_json
                             FROM programs
-                            WHERE version = %s 
+                            WHERE version = {parameter}
                             AND achievements_json IS NOT NULL
                             ORDER BY created_at DESC
-                            LIMIT %s
+                            LIMIT {parameter}
                         """,
                         (version, self.window_size),
                     )
@@ -208,7 +220,10 @@ class KLDiversityAchievementSampler(DBSampler):
                         program_id = np.random.choice(program_ids, p=softmax_probs)
 
                     # Fetch the selected program
-                    cur.execute(f"SELECT * FROM programs WHERE id = {int(program_id)}")
+                    cur.execute(
+                        f"SELECT * FROM programs WHERE id = {parameter}",
+                        (int(program_id),),
+                    )
 
                     row = cur.fetchone()
                     return Program.from_row(dict(row)) if row else None

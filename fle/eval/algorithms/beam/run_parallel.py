@@ -16,7 +16,7 @@ from fle.commons.db_client import create_db_client
 from fle.commons.models.game_state import GameState
 from fle.env import FactorioInstance
 from fle.eval.algorithms.beam import ParallelBeamConfig, ParallelBeamSearch
-from fle.eval.algorithms.beam.run import MANUAL, OBSERVATION_SPACE, SYSTEM_PROMPT
+from fle.eval.entrypoints.beam_run import MANUAL, OBSERVATION_SPACE, SYSTEM_PROMPT
 
 os.environ.update({"FORCE_COLOR": "1", "TERM": "xterm-256color"})
 load_dotenv()
@@ -127,7 +127,7 @@ async def run_model_search(
         # for prog in resume_heads:
         #     assert prog.depth == depth, "All beam head depths must be the same in order to resume."
 
-        current_depth = depth
+        current_depth = depth + 1
 
     config = ParallelBeamConfig(
         beam_width=4,
@@ -167,7 +167,7 @@ async def run_model_search(
         resume_heads=resume_heads,
     )
 
-    if resume_version:
+    if resume_version is not None:
         await parallel_beam._verify_version_compatibility()
 
     await parallel_beam.search(n_iterations=1024)
@@ -223,9 +223,9 @@ async def main():
     args = parser.parse_args()
 
     model_configs = [
-        {"model": "meta-llama/Llama-3.3-70B-Instruct-Turbo", "resume_version": 483},
-        {"model": "gpt-4o-mini", "resume_version": 484},
-        {"model": "gpt-4o", "resume_version": 485},
+        {"model": "meta-llama/Llama-3.3-70B-Instruct-Turbo"},
+        {"model": "gpt-4o-mini"},
+        {"model": "gpt-4o"},
     ]
 
     if args.resume_versions:

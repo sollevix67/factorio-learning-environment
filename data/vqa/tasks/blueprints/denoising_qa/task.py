@@ -8,7 +8,6 @@ from inspect_ai import eval
 
 # Import all tasks from the task modules
 from data.vqa.tasks import *
-from data.vqa.hook import *
 
 from data.vqa.common_solvers import (
     validate_qa_answerability,
@@ -87,5 +86,4 @@ if __name__ == "__main__":
         model=model,
         limit=10,
         log_dir="../../logs",
-        hooks=[VQAPairsHook()],
     )

@@ -2,12 +2,12 @@
 
 import hashlib
 import json
-import os
 from pathlib import Path
 from typing import Dict, Any, Union, Optional
 from datetime import datetime
 from fle.commons.models.rendered_image import RenderedImage
 from dotenv import load_dotenv
+from data.vqa.utils import get_dataset_dir
 
 load_dotenv()
 
@@ -243,7 +243,7 @@ def save_rendered_image(
     blueprint: Optional[Dict[str, Any]] = None,
     metadata: Optional[Dict[str, Any]] = None,
     modification_info: Optional[str] = None,
-    base_dir: str = os.getenv("VQA_DATASET_DIR"),
+    base_dir: str | Path | None = None,
     is_map: bool = False,
     is_factory: bool = False,
 ) -> str:
@@ -291,9 +291,9 @@ def save_rendered_image(
 
     # Create full path with subdirectory
     if subdirectory:
-        save_dir = Path(base_dir) / subdirectory
+        save_dir = get_dataset_dir(base_dir) / subdirectory
     else:
-        save_dir = Path(base_dir)
+        save_dir = get_dataset_dir(base_dir)
 
     # Ensure directory exists
     save_dir.mkdir(parents=True, exist_ok=True)
@@ -326,7 +326,7 @@ def save_rendered_image(
 
 
 def load_image_and_metadata(
-    image_id: str, base_dir: str = os.getenv("VQA_DATASET_DIR")
+    image_id: str, base_dir: str | Path | None = None
 ) -> tuple[Optional[str], Optional[Dict[str, Any]]]:
     """
     Load an image and its associated metadata by ID.
@@ -342,7 +342,7 @@ def load_image_and_metadata(
     id_path = Path(image_id)
 
     # Construct full paths
-    image_path = Path(base_dir) / id_path
+    image_path = get_dataset_dir(base_dir) / id_path
 
     # Extract the base name without extension for metadata file
     base_name = id_path.stem
@@ -360,7 +360,7 @@ def load_image_and_metadata(
 
 
 def get_image_full_path(
-    image_id: str, base_dir: str = os.getenv("VQA_DATASET_DIR")
+    image_id: str, base_dir: str | Path | None = None
 ) -> str:
     """
     Get the full filesystem path for an image given its ID.
@@ -372,20 +372,21 @@ def get_image_full_path(
     Returns:
         Full filesystem path to the image
     """
-    return str(Path(base_dir) / image_id)
+    return str(get_dataset_dir(base_dir) / image_id)
 
 
-def ensure_image_directories(base_dir: str = os.getenv("VQA_DATASET_DIR")) -> None:
+def ensure_image_directories(base_dir: str | Path | None = None) -> None:
     """
     Ensure all required image subdirectories exist.
 
     Args:
         base_dir: Base directory for images
     """
+    base_path = get_dataset_dir(base_dir)
     directories = [
-        Path(base_dir),
-        Path(base_dir) / "blueprints",
-        Path(base_dir) / "terrain",
+        base_path,
+        base_path / "blueprints",
+        base_path / "terrain",
     ]
 
     for directory in directories:
@@ -397,7 +398,7 @@ def save_map_render(
     position: Optional[Dict[str, float]] = None,
     radius: int = 64,
     metadata: Optional[Dict[str, Any]] = None,
-    base_dir: str = os.getenv("VQA_DATASET_DIR"),
+    base_dir: str | Path | None = None,
 ) -> str:
     """
     Convenience function specifically for saving game map renders.

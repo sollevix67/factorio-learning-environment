@@ -16,6 +16,7 @@ from fle.eval.inspect.eval_set import (
     create_throughput_task,
     create_unbounded_production_task,
     OPEN_PLAY_PRODUCTION,
+    select_solver_name,
 )
 from fle.eval.inspect.sandbox.sandbox_solver import (
     factorio_sandbox_controlled_solver,
@@ -28,6 +29,7 @@ SANDBOX_CONFIG = ("docker", COMPOSE_PATH)
 
 
 def _sandbox_throughput(env_id: str, target: int = 16) -> Task:
+    select_solver_name("controlled", ("controlled",))
     return create_throughput_task(
         env_id,
         target=target,
@@ -37,6 +39,7 @@ def _sandbox_throughput(env_id: str, target: int = 16) -> Task:
 
 
 def _sandbox_unbounded(env_id: str) -> Task:
+    select_solver_name("unbounded", ("unbounded",))
     return create_unbounded_production_task(
         env_id,
         solver=factorio_sandbox_unbounded_solver(),

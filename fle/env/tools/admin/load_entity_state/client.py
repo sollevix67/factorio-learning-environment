@@ -14,7 +14,7 @@ class LoadEntityState(Tool):
         """
         Loads the entity state back into the game.
         :param entities: Either a list of un-serialized dictionaries or a string containing Base64 encoded JSON data representing the entities to load.
-        :return: True if successful, False otherwise
+        :return: True if successful. Raises if Factorio refused the restore.
         """
 
         if isinstance(entities, str):
@@ -25,5 +25,6 @@ class LoadEntityState(Tool):
             entities = json.dumps(entities)
 
         result, _ = self.execute(self.player_index, entities)
-
-        return result
+        if result is not True:
+            raise RuntimeError(f"Factorio could not restore entity state: {result}")
+        return True

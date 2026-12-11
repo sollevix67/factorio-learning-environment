@@ -156,7 +156,7 @@ class ParallelPlanningMCTS:
                 instances=group_instances,
                 value_accrual_time=3,
                 logger=self.logger,
-                error_penalty=self.config.mcts_kwargs["error_penalty"],
+                error_penalty=self.config.mcts_kwargs.get("error_penalty", 10),
             )
 
             # Create MCTS instance

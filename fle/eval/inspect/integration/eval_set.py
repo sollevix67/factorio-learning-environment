@@ -15,6 +15,7 @@ from fle.eval.inspect.eval_set import (
     THROUGHPUT_TASKS,
     UNBOUNDED_PRODUCTION_TASKS,
     OPEN_PLAY_PRODUCTION,
+    select_solver_name,
 )
 from fle.eval.inspect.integration.solver import (
     factorio_controlled_solver,
@@ -58,16 +59,15 @@ SOLVER_MAP = {
     "reasoning_only": factorio_reasoning_only_solver,
     "pruned_gamestate": factorio_pruned_gamestate_solver,
 }
+OPEN_PLAY_SOLVERS = tuple(name for name in SOLVER_MAP if name != "controlled")
 
 
 def get_solver_for_task(task_type: str = "throughput"):
-    """Get the appropriate solver based on FLE_SOLVER env var or task type."""
-    solver_name = os.getenv("FLE_SOLVER")
-    if solver_name and solver_name in SOLVER_MAP:
-        return SOLVER_MAP[solver_name]()
     if task_type == "unbounded":
-        return factorio_unbounded_solver()
-    return factorio_controlled_solver()
+        solver_name = select_solver_name("unbounded", OPEN_PLAY_SOLVERS)
+    else:
+        solver_name = select_solver_name("controlled", ("controlled",))
+    return SOLVER_MAP[solver_name]()
 
 
 # =============================================================================
@@ -334,9 +334,8 @@ def _create_solver_variant_task(solver_name: str) -> Task:
     """Create an open_play task with a specific solver variant."""
     task_config = UNBOUNDED_PRODUCTION_TASKS.get(OPEN_PLAY_PRODUCTION)
 
-    solver_fn = SOLVER_MAP.get(solver_name)
-    if not solver_fn:
-        raise ValueError(f"Unknown solver: {solver_name}")
+    if solver_name not in OPEN_PLAY_SOLVERS:
+        raise ValueError(f"Solver {solver_name!r} is incompatible with open-play tasks")
 
     return Task(
         dataset=[
@@ -358,7 +357,7 @@ def _create_solver_variant_task(solver_name: str) -> Task:
             )
             for i in range(32)
         ],
-        solver=solver_fn(),
+        solver=SOLVER_MAP[solver_name](),
         scorer=[
             production_score(),
             automated_production_score(),

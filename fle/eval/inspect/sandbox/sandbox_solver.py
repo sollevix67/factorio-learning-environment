@@ -31,6 +31,7 @@ from jinja2 import Template
 
 from fle.eval.inspect.integration.solver import (
     InvalidPolicyError,
+    openrouter_generation_options,
     TrajectoryData,
     parse_policy,
     should_record_intermediate_score,
@@ -248,10 +249,11 @@ Analyze the current state and write a Python program using the FLE API to progre
                     # Generate LLM response (host-side)
                     generation_config = {
                         "max_tokens": 4096,
-                        "transforms": ["middle-out"],
                         "reasoning_effort": "minimal",
                     }
-                    state.output = await get_model().generate(
+                    model = get_model()
+                    generation_config.update(openrouter_generation_options(model))
+                    state.output = await model.generate(
                         input=state.messages,
                         config=generation_config,
                     )
@@ -355,6 +357,7 @@ Continue to step {step + 2}."""
                         "production_score": production_score,
                         "program_length": len(program.code),
                         "execution_time": step_time,
+                        "sleep_duration": exec_result.get("sleep_duration", 0.0),
                         "program_content": (
                             program.code[:200] + "..."
                             if len(program.code) > 200
@@ -385,6 +388,9 @@ Continue to step {step + 2}."""
                         trajectory_data.steps = step_results
                         trajectory_data.scores = production_scores
                         trajectory_data.ticks = game_ticks
+                        trajectory_data.sleep_durations = [
+                            result["sleep_duration"] for result in step_results
+                        ]
 
                         # Apply intermediate scoring
                         try:
@@ -425,6 +431,9 @@ Continue to step {step + 2}."""
             trajectory_data.steps = step_results
             trajectory_data.scores = production_scores
             trajectory_data.ticks = game_ticks
+            trajectory_data.sleep_durations = [
+                result["sleep_duration"] for result in step_results
+            ]
 
             state.output = ModelOutput(
                 completion=f"Completed {len(step_results)}-step trajectory with final score: {final_score:.1f}",
@@ -586,11 +595,7 @@ def factorio_sandbox_unbounded_solver():
                         "cache": CachePolicy(per_epoch=False),
                     }
                     _model = get_model()
-                    model_name_str = (
-                        getattr(_model, "name", "") if hasattr(_model, "name") else ""
-                    )
-                    if model_name_str and "openrouter" in model_name_str:
-                        generation_config["transforms"] = ["middle-out"]
+                    generation_config.update(openrouter_generation_options(_model))
 
                     inference_start = time.time()
                     try:
@@ -628,9 +633,8 @@ def factorio_sandbox_unbounded_solver():
 
                     policy_time = exec_result.get("policy_execution_time", 0.0)
                     policy_execution_latencies.append(float(policy_time))
-                    sleep_durations.append(
-                        0.0
-                    )  # Sleep tracking not available through bridge
+                    step_sleep_duration = exec_result.get("sleep_duration", 0.0)
+                    sleep_durations.append(step_sleep_duration)
 
                     # Process results
                     program_output = exec_result.get("result", "No output captured")
@@ -746,7 +750,7 @@ def factorio_sandbox_unbounded_solver():
                         "inference_latency": inference_time,
                         "env_execution_latency": env_time,
                         "policy_execution_latency": policy_time,
-                        "sleep_duration": 0.0,
+                        "sleep_duration": step_sleep_duration,
                     }
                     step_results.append(step_result)
 

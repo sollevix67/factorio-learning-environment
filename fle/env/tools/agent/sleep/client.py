@@ -1,4 +1,6 @@
-from time import sleep
+from contextlib import suppress
+from math import ceil
+from time import monotonic, sleep
 import threading
 
 from fle.env.tools import Tool
@@ -29,25 +31,48 @@ class Sleep(Tool):
         cls._local.step_sleep_duration += duration
 
     def __call__(self, seconds: int) -> bool:
-        """
-        Sleep for up to 15 seconds before continuing. Useful for waiting for actions to complete.
-        :param seconds: Number of seconds to sleep.
-        :return: True if sleep was successful.
-        """
-        # Track elapsed ticks for appropriate sleep calculation
-        ticks_before = self.game_state.instance.get_elapsed_ticks()
+        """Wait for the requested number of in-game seconds."""
+        ticks = ceil(seconds * 60)
+        if ticks <= 0:
+            return True
 
-        # Update elapsed ticks on server
-        _, _ = self.execute(seconds)
+        started = monotonic()
+        expected = ticks / 60 / self.game_state.instance.get_speed()
+        deadline = started + max(expected + 5.0, expected * 3)
+        client = self.connection.rcon_client
+        action_deadline = getattr(client, "action_deadline", None)
+        if action_deadline is not None:
+            deadline = min(deadline, action_deadline)
+        connection = client.rcon_socket
+        previous_timeout = connection.gettimeout() if connection is not None else None
 
-        # Sleep for the appropriate real-world time based on elapsed ticks
-        ticks_after = self.game_state.instance.get_elapsed_ticks()
-        ticks_added = ticks_after - ticks_before
-        if ticks_added > 0:
-            game_speed = self.game_state.instance.get_speed()
-            real_world_sleep = ticks_added / 60 / game_speed if game_speed > 0 else 0
-            sleep(real_world_sleep)
-            # Track the accumulated sleep duration for this step
-            Sleep._add_sleep_duration(real_world_sleep)
+        def check_tick(*args):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Factorio did not advance {ticks} ticks during sleep")
+            if connection is not None:
+                connection.settimeout(
+                    min(remaining, previous_timeout) if previous_timeout else remaining
+                )
+            result, _ = self.execute(*args)
+            return result
 
-        return True
+        try:
+            start_tick = check_tick()
+            if type(start_tick) is not int:
+                raise RuntimeError(f"Could not read Factorio tick: {start_tick}")
+
+            sleep(min(expected, max(0.0, deadline - monotonic())))
+
+            while True:
+                finished = check_tick(start_tick, ticks)
+                if finished is True:
+                    return True
+                if finished is not False:
+                    raise RuntimeError(f"Could not check Factorio tick: {finished}")
+                sleep(min(0.05, max(0.0, deadline - monotonic())))
+        finally:
+            if connection is not None:
+                with suppress(OSError):
+                    connection.settimeout(previous_timeout)
+            self._add_sleep_duration(monotonic() - started)

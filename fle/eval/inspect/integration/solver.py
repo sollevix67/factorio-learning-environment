@@ -5,6 +5,7 @@ Contains two solvers:
 - factorio_unbounded_solver: For open-play tasks tracking cumulative production score
 """
 
+import asyncio
 import logging
 import math
 import os
@@ -42,7 +43,6 @@ from fle.eval.inspect.integration.simple_server_pool import (
 from fle.eval.tasks.task_definitions.lab_play.throughput_tasks import THROUGHPUT_TASKS
 from fle.agents import Policy
 from fle.agents.llm.parsing import parse_response
-from fle.env.tools.agent.sleep.client import Sleep
 
 
 import importlib.resources
@@ -67,6 +67,31 @@ def parse_policy(output: ModelOutput) -> Policy:
 def should_record_intermediate_score(completed_steps: int) -> bool:
     # Full-history scoring at powers of two keeps the total work linear.
     return completed_steps.bit_count() == 1
+
+
+async def call_factorio(function, /, *args, **kwargs):
+    """Wait for a game call to finish before cancellation can release its server."""
+    operation = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(operation)
+    except asyncio.CancelledError:
+        while not operation.done():
+            try:
+                await asyncio.shield(operation)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not operation.cancelled():
+            operation.exception()
+        raise
+
+
+def openrouter_generation_options(model):
+    if str(model).startswith("openrouter/"):
+        extra_body = model.config.extra_body or {}
+        return {"extra_body": {"transforms": ["middle-out"], **extra_body}}
+    return {}
 
 
 def _load_prompt_template(filename: str) -> Template:
@@ -243,22 +268,15 @@ def factorio_controlled_solver():
                 f"🎯 Target: {trajectory_length} steps using model {model_name}"
             )
 
-            # Get server allocation with round-robin API key assignment
+            # Get a Factorio server
             pool = await get_simple_server_pool()
-            allocation = await pool.get_server_allocation()
-            run_idx = allocation.run_idx
-            if allocation.api_key:
-                logger.info(
-                    f"📡 Allocated server factorio_{run_idx} with API key index {allocation.api_key_index}"
-                )
-            else:
-                logger.info(f"📡 Allocated server factorio_{run_idx}")
+            run_idx = await pool.get_run_idx()
 
             # Create gym environment
-            gym_env: FactorioGymEnv = gym.make(
-                env_id, disable_env_checker=True, run_idx=run_idx
+            gym_env = await call_factorio(
+                gym.make, env_id, disable_env_checker=True, run_idx=run_idx
             )
-            gym_env.reset()
+            await call_factorio(gym_env.reset)
 
             logger.info("🎮 Connected to Factorio server")
 
@@ -352,7 +370,9 @@ Now begin working toward this objective step by step."""
 
                 try:
                     # Get current observation from Factorio
-                    observation: Observation = gym_env.get_observation()
+                    observation: Observation = await call_factorio(
+                        gym_env.get_observation
+                    )
                     # Don't include flows in pre-step observation since they're cumulative totals
                     # Flows are only meaningful after a step (showing delta production)
                     obs_formatted = TreeObservationFormatter(
@@ -409,7 +429,9 @@ Analyze the current state and write a Python program using the FLE API to progre
                         # "temperature": 0.1
                     }
 
-                    state.output = await get_model(transforms=["middle-out"]).generate(
+                    model = get_model()
+                    generation_config.update(openrouter_generation_options(model))
+                    state.output = await model.generate(
                         input=state.messages,
                         config=generation_config,
                     )
@@ -434,9 +456,11 @@ Analyze the current state and write a Python program using the FLE API to progre
 
                     # Execute action in Factorio and capture results
                     action = Action(agent_idx=0, code=program.code)
-                    obs, reward, terminated, truncated, info = gym_env.step(action)
+                    obs, reward, terminated, truncated, info = await call_factorio(
+                        gym_env.step, action
+                    )
                     # Clear enemies after each step to prevent interference
-                    gym_env.background_step()
+                    await call_factorio(gym_env.background_step)
 
                     # Log execution details
                     logger.info(
@@ -466,7 +490,9 @@ Analyze the current state and write a Python program using the FLE API to progre
 
                     # Record game ticks and calculate cost
                     try:
-                        current_ticks = gym_env.instance.get_elapsed_ticks()
+                        current_ticks = await call_factorio(
+                            gym_env.instance.get_elapsed_ticks
+                        )
                         previous_ticks = game_ticks[-1] if game_ticks else 0
                         ticks_cost = current_ticks - previous_ticks
                         game_ticks.append(current_ticks)
@@ -579,6 +605,7 @@ Continue to step {step + 2}."""
                         "production_score": production_score,
                         "program_length": len(program.code),
                         "execution_time": step_time,
+                        "sleep_duration": info.get("sleep_duration", 0.0),
                         "program_content": program.code[:200] + "..."
                         if len(program.code) > 200
                         else program.code,
@@ -603,6 +630,9 @@ Continue to step {step + 2}."""
                         trajectory_data.scores = production_scores
                         trajectory_data.automated_scores = automated_production_scores
                         trajectory_data.ticks = game_ticks
+                        trajectory_data.sleep_durations = [
+                            result["sleep_duration"] for result in step_results
+                        ]
 
                         # Apply intermediate scoring for real-time metrics tracking
                         try:
@@ -663,6 +693,9 @@ Continue to step {step + 2}."""
             trajectory_data.scores = production_scores
             trajectory_data.automated_scores = automated_production_scores
             trajectory_data.ticks = game_ticks
+            trajectory_data.sleep_durations = [
+                result["sleep_duration"] for result in step_results
+            ]
 
             # Set final model output with summary
             state.output = ModelOutput(
@@ -737,16 +770,9 @@ def factorio_unbounded_solver():
                 f"🎯 Target: {trajectory_length} steps using model {model_name}"
             )
 
-            # Get server allocation with round-robin API key assignment
+            # Get a Factorio server
             pool = await get_simple_server_pool()
-            allocation = await pool.get_server_allocation()
-            run_idx = allocation.run_idx
-            if allocation.api_key:
-                logger.warning(
-                    f"📡 Allocated server factorio_{run_idx} with API key index {allocation.api_key_index}"
-                )
-            else:
-                logger.warning(f"📡 Allocated server factorio_{run_idx}")
+            run_idx = await pool.get_run_idx()
 
             AGENT_ID = 0
             # Initial radius
@@ -754,10 +780,10 @@ def factorio_unbounded_solver():
 
             # Create gym environment - always use open_play for unbounded tasks
             # open_play uses DefaultTask which has no throughput requirements
-            gym_env: FactorioGymEnv = gym.make(
-                gym_env_id, disable_env_checker=True, run_idx=run_idx
+            gym_env = await call_factorio(
+                gym.make, gym_env_id, disable_env_checker=True, run_idx=run_idx
             )
-            gym_env.reset()
+            await call_factorio(gym_env.reset)
 
             logger.info("Connected to Factorio server")
 
@@ -825,19 +851,20 @@ def factorio_unbounded_solver():
             for step in range(trajectory_length):
                 step_start = time.time()
 
-                # Reset sleep duration tracking for this step
-                Sleep.reset_step_sleep_duration()
-
                 try:
                     try:
                         # Clear enemies before each step to prevent interference
-                        gym_env.background_step(step=step + INITIAL_RADIUS)
+                        await call_factorio(
+                            gym_env.background_step, step=step + INITIAL_RADIUS
+                        )
                     except Exception as ee:
                         logger.warning(f"Environment error: Clearing enemies: {ee}")
                         raise Exception(f"Clearing enemies: {ee}") from ee
 
                     # Get current observation from Factorio
-                    observation: Observation = gym_env.get_observation()
+                    observation: Observation = await call_factorio(
+                        gym_env.get_observation
+                    )
                     # Don't include flows in pre-step observation since they're cumulative totals
                     # Flows are only meaningful after a step (showing delta production)
                     obs_formatted = TreeObservationFormatter(
@@ -912,12 +939,7 @@ def factorio_unbounded_solver():
                         # "reasoning_effort": "minimal",
                     }
                     _model = get_model()
-                    # Safely access model name - handle cases where get_model() returns unexpected types
-                    model_name_str = (
-                        getattr(_model, "name", "") if hasattr(_model, "name") else ""
-                    )
-                    if model_name_str and "openrouter" in model_name_str:
-                        generation_config["transforms"] = ["middle-out"]
+                    generation_config.update(openrouter_generation_options(_model))
 
                     # Track inference latency
                     inference_start = time.time()
@@ -969,7 +991,9 @@ def factorio_unbounded_solver():
                     action = Action(agent_idx=AGENT_ID, code=program.code)
                     # Track environment execution latency
                     env_start = time.time()
-                    obs, reward, terminated, truncated, info = gym_env.step(action)
+                    obs, reward, terminated, truncated, info = await call_factorio(
+                        gym_env.step, action
+                    )
                     env_time = time.time() - env_start
                     env_execution_latencies.append(env_time)
 
@@ -983,7 +1007,7 @@ def factorio_unbounded_solver():
                         policy_execution_latencies.append(float(policy_time))
 
                     # Get accumulated sleep duration for this step
-                    step_sleep_duration = Sleep.get_step_sleep_duration()
+                    step_sleep_duration = info.get("sleep_duration", 0.0)
                     sleep_durations.append(step_sleep_duration)
 
                     # Log execution details with latency info
@@ -1043,7 +1067,9 @@ def factorio_unbounded_solver():
 
                     # Record game ticks and calculate cost
                     try:
-                        current_ticks = gym_env.instance.get_elapsed_ticks()
+                        current_ticks = await call_factorio(
+                            gym_env.instance.get_elapsed_ticks
+                        )
                         previous_ticks = game_ticks[-1] if game_ticks else 0
                         ticks_cost = current_ticks - previous_ticks
                         game_ticks.append(current_ticks)

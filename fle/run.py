@@ -3,7 +3,9 @@ import os
 import sys
 import shutil
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import importlib.resources
 
 
@@ -59,8 +61,9 @@ def fle_inspect_eval(args):
     """New command: fle inspect-eval using Inspect framework"""
     _eval_integration_dir = Path(__file__).parent / "eval" / "inspect" / "integration"
     _eval_sandbox_dir = Path(__file__).parent / "eval" / "inspect" / "sandbox"
+    sandbox = getattr(args, "sandbox", False)
 
-    if getattr(args, "sandbox", False):
+    if sandbox:
         _eval_set_path = str(_eval_sandbox_dir / "sandbox_eval_set.py")
     else:
         _eval_set_path = str(_eval_integration_dir / "eval_set.py")
@@ -144,12 +147,13 @@ def fle_inspect_eval(args):
                 f"{_eval_set_path}@{task_name}",
             ]
             print(f"Unbounded production task: {task_name}")
-        elif args.env_id:
+        elif args.env_id or sandbox:
             # Use specific task from eval set
+            task_name = args.env_id or "iron_ore_throughput"
             cmd = [
                 "inspect",
                 "eval",
-                f"{_eval_set_path}@{args.env_id}",
+                f"{_eval_set_path}@{task_name}",
             ]
         else:
             # Use the working controlled solver via agent_task.py
@@ -267,7 +271,7 @@ def fle_inspect_eval(args):
             print(f"Scenario: {args.scenario}")
 
         # For sandbox mode: ensure the Docker image is built
-        if getattr(args, "sandbox", False):
+        if sandbox:
             if not _sandbox_image_exists():
                 print(
                     f"Sandbox image '{SANDBOX_IMAGE}' not found. Building automatically..."
@@ -282,7 +286,7 @@ def fle_inspect_eval(args):
         explicit_server = os.getenv("FACTORIO_SERVER_ADDRESS") and os.getenv(
             "FACTORIO_SERVER_PORT"
         )
-        if not getattr(args, "sandbox", False) and not explicit_server:
+        if not sandbox and not explicit_server:
             import time
             from factorio_rcon import RCONBaseError, RCONClient
             from fle.cluster.run_envs import ClusterManager, RCON_PASSWORD
@@ -390,7 +394,7 @@ def fle_sprites(args):
         sys.exit(1)
 
 
-SANDBOX_IMAGE = "fle-sandbox:0.4.8"
+SANDBOX_IMAGE = "fle-sandbox:0.4.8-2"
 
 
 def _sandbox_image_exists() -> bool:
@@ -405,37 +409,26 @@ def _sandbox_image_exists() -> bool:
         return False
 
 
-def _find_sandbox_build_context() -> Path:
-    """Locate the build context for the sandbox Dockerfile.
-
-    For editable installs this is the repo root.
-    For regular pip installs the package files are in site-packages;
-    we walk up from the fle package to find pyproject.toml.
-    """
-    pkg_root = Path(importlib.resources.files("fle"))  # .../fle/
-    # The build context needs to be the parent containing pyproject.toml + fle/
-    repo_root = pkg_root.parent
-    if (repo_root / "pyproject.toml").exists():
-        return repo_root
-
-    # Fallback: search upward (handles nested src layouts)
-    for parent in pkg_root.parents:
-        if (parent / "pyproject.toml").exists() and (parent / "fle").is_dir():
-            return parent
-
-    raise FileNotFoundError(
-        f"Cannot find build context (pyproject.toml + fle/) from package at {pkg_root}. "
-        f"Are you in the FLE repository, or did you install from source?"
-    )
-
-
-def _find_sandbox_dockerfile() -> Path:
-    """Locate the sandbox Dockerfile within the installed package."""
+@contextmanager
+def _sandbox_build_context():
+    """Provide the Docker build context for a checkout or installed wheel."""
     pkg_root = Path(importlib.resources.files("fle"))
-    dockerfile = pkg_root / "eval" / "inspect" / "sandbox" / "Dockerfile"
-    if dockerfile.exists():
-        return dockerfile
-    raise FileNotFoundError(f"Sandbox Dockerfile not found at {dockerfile}")
+    repo_root = pkg_root.parent
+    if (repo_root / "pyproject.toml").is_file():
+        yield repo_root
+        return
+
+    build_files = pkg_root / "eval" / "inspect" / "sandbox" / "build-files"
+    with TemporaryDirectory(prefix="fle-sandbox-") as temp_dir:
+        context = Path(temp_dir)
+        for name in ("pyproject.toml", "README.md"):
+            shutil.copy2(build_files / name, context / name)
+        shutil.copytree(
+            pkg_root,
+            context / "fle",
+            ignore=shutil.ignore_patterns("__pycache__", "build-files"),
+        )
+        yield context
 
 
 def sandbox_build(force: bool = False) -> bool:
@@ -450,34 +443,30 @@ def sandbox_build(force: bool = False) -> bool:
         return True
 
     try:
-        build_context = _find_sandbox_build_context()
-        dockerfile = _find_sandbox_dockerfile()
-    except FileNotFoundError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        return False
-
-    print(f"Building sandbox image '{SANDBOX_IMAGE}'...")
-    print(f"  Build context: {build_context}")
-    print(f"  Dockerfile:    {dockerfile}")
-
-    cmd = [
-        "docker",
-        "build",
-        "-f",
-        str(dockerfile),
-        "-t",
-        SANDBOX_IMAGE,
-        str(build_context),
-    ]
-    try:
-        subprocess.run(cmd, check=True)
+        with _sandbox_build_context() as context:
+            dockerfile = context / "fle/eval/inspect/sandbox/Dockerfile"
+            print(f"Building sandbox image '{SANDBOX_IMAGE}'...")
+            print(f"  Build context: {context}")
+            print(f"  Dockerfile:    {dockerfile}")
+            subprocess.run(
+                [
+                    "docker",
+                    "build",
+                    "-f",
+                    str(dockerfile),
+                    "-t",
+                    SANDBOX_IMAGE,
+                    str(context),
+                ],
+                check=True,
+            )
         print(f"Sandbox image '{SANDBOX_IMAGE}' built successfully.")
         return True
     except subprocess.CalledProcessError as e:
         print(f"Error: Docker build failed (exit code {e.returncode})", file=sys.stderr)
         return False
-    except FileNotFoundError:
-        print("Error: Docker is not installed or not in PATH.", file=sys.stderr)
+    except FileNotFoundError as e:
+        print(f"Error: {e}", file=sys.stderr)
         return False
 
 
@@ -596,7 +585,7 @@ Examples:
         "OpenAI-compatible endpoints (e.g. vLLM, LM Studio, llama-server)",
     )
     parser_inspect.add_argument(
-        "--env-id", help="Specific environment/task to evaluate (default: all tasks)"
+        "--env-id", help="Task to evaluate (throughput default: iron_ore_throughput)"
     )
     parser_inspect.add_argument(
         "--init-retries",

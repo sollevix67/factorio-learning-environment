@@ -31,7 +31,6 @@ from inspect_ai import Task, task
 from inspect_ai.dataset import Sample
 
 from fle.eval.inspect.integration.solver import (
-    factorio_controlled_solver,
     factorio_unbounded_solver,
 )
 from fle.eval.inspect.integration.solver_variants import (
@@ -59,7 +58,6 @@ from fle.eval.tasks.task_definitions.unbounded.unbounded_tasks import (
 # Solver mapping for all experiment variants
 SOLVER_MAP = {
     "unbounded": factorio_unbounded_solver,
-    "controlled": factorio_controlled_solver,
     "no_image_history": factorio_no_image_history_solver,
     "aggressive_trim": factorio_aggressive_trim_solver,
     "text_only": factorio_text_only_solver,

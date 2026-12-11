@@ -5,7 +5,7 @@ from inspect_ai import Task, task
 from inspect_ai.dataset import Sample
 from typing import List
 
-from fle.eval.inspect.integration.solver import factorio_controlled_solver
+from fle.eval.inspect.integration.eval_set import get_solver_for_task
 from fle.eval.inspect.integration.scorers import simple_production_score
 from fle.eval.tasks.task_definitions.lab_play.throughput_tasks import THROUGHPUT_TASKS
 
@@ -18,7 +18,7 @@ def create_factorio_task(env_id: str):
         """Dynamic Factorio task with environment-specific name"""
         return Task(
             dataset=create_agent_dataset(),
-            solver=factorio_controlled_solver(),
+            solver=get_solver_for_task(),
             scorer=simple_production_score(),
             name=env_id,  # Use the actual task name
         )
@@ -36,7 +36,7 @@ def factorio_agent_evaluation():
 
     return Task(
         dataset=create_agent_dataset(),
-        solver=factorio_controlled_solver(),  # Use controlled solver for full trajectory
+        solver=get_solver_for_task(),
         scorer=simple_production_score(),
         name=env_id,  # Use the actual task name for better identification
     )

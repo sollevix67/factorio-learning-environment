@@ -1081,6 +1081,7 @@ class FactorioNamespace:
 
             return node.lineno
 
+        self._evaluation_failed = False
         tree = ast.parse(expr)
         self.logging_results = {}
         self.line_value = 0
@@ -1127,6 +1128,7 @@ class FactorioNamespace:
 
                 last_successful_state = dict(self.persistent_vars)
             except (Exception, NameError, SystemExit) as e:
+                self._evaluation_failed = True
                 self._sequential_exception_count += 1
                 error_traceback = traceback.format_exc()
                 error_lines = self._extract_error_lines(expr, error_traceback)

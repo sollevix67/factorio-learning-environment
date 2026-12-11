@@ -25,17 +25,13 @@ async def undo() -> str:
     if not vcs:
         return "VCS not initialized. Please connect to a server first."
 
-    prev_commit_id = vcs.undo()
+    try:
+        prev_commit_id = vcs.undo()
+    except (RuntimeError, OSError, KeyError) as exc:
+        return f"Failed to undo last operation: {exc}"
     if not prev_commit_id:
         return "Nothing to undo. Already at initial state."
-
-    # Apply the previous state
-    success = vcs.apply_to_instance(prev_commit_id)
-
-    if success:
-        return f"Undid last operation. Restored to commit {prev_commit_id[:8]}"
-    else:
-        return "Failed to restore previous state"
+    return f"Undid last operation. Restored to commit {prev_commit_id[:8]}"
 
 
 @mcp.tool()
@@ -99,15 +95,8 @@ async def restore(ref: str) -> str:
             commit_id = ref
 
     try:
-        # Apply the state
-        success = vcs.apply_to_instance(commit_id)
-
-        if success:
-            # Update HEAD and undo stack
-            vcs.checkout(commit_id)
-            return f"Successfully restored to {ref} (commit {commit_id[:8]})"
-        else:
-            return f"Failed to restore: no state data in commit {commit_id[:8]}"
+        vcs.checkout(commit_id, restore_game=True)
+        return f"Successfully restored to {ref} (commit {commit_id[:8]})"
     except Exception as e:
         return f"Error restoring checkpoint: {str(e)}"
 

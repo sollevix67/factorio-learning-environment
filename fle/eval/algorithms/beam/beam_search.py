@@ -2,9 +2,11 @@ import asyncio
 import copy
 import json
 import logging
+import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass
-from enum import Enum
+from datetime import datetime
 from math import floor
 from typing import Any, Dict, List, Optional
 
@@ -20,6 +22,12 @@ from fle.commons.models.message import Message
 from fle.commons.models.program import Program
 from fle.env import FactorioInstance
 from fle.eval.algorithms.mcts.evaluator import Evaluator
+from fle.eval.algorithms.mcts.mcts_factory import (
+    MODEL_LOGIT_BIASES as MODEL_LOGIT_BIASES,  # noqa: PLC0414
+    ModelFamily as ModelFamily,  # noqa: PLC0414
+    get_logit_bias as get_logit_bias,  # noqa: PLC0414
+    get_model_family as get_model_family,  # noqa: PLC0414
+)
 
 from ..mcts import MCTS, GroupedFactorioLogger, InstanceGroup
 
@@ -28,68 +36,6 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 load_dotenv()
-
-
-class ModelFamily(Enum):
-    GPT = "gpt"
-    LLAMA = "llama"
-    GEMINI = "gemini"
-    CLAUDE = "claude"
-    QWEN = "qwen"
-    DEEPSEEK = "deepseek"
-    UNKNOWN = "unknown"
-
-
-# Token mappings for different model families
-MODEL_LOGIT_BIASES = {
-    ModelFamily.GPT: {
-        "15714": -100,  # 'LINE'
-        "193595": -100,  # 'LINES'
-        "145968": -100,  # ' CUT'
-        "27": -100,  # '<'
-        "20225": -100,  # '/>'
-        "7032": -100,  # 'while'
-    },
-    ModelFamily.LLAMA: {
-        "8429": -100,  # 'LINE'
-        "34708": -100,  # 'LINES'
-        "56670": -100,  # '<L'
-        "27": -100,  # '<'
-        "9883": -100,  # '/>'
-        "3556": -100,  # 'while'
-        "1418": -100,  # ' while'
-    },
-    ModelFamily.QWEN: {},  # Placeholder for Qwen-specific biases
-    ModelFamily.GEMINI: {},  # Placeholder for Gemini-specific biases
-    ModelFamily.CLAUDE: {},  # Placeholder for Claude-specific biases
-    ModelFamily.DEEPSEEK: {},  # Placeholder for DeepSeek-specific biases
-}
-
-
-def get_model_family(model_name: str) -> ModelFamily:
-    """Determine the model family from the model name."""
-    model_name = model_name.lower()
-
-    if any(name in model_name for name in ["gpt-", "ft:gpt-"]):
-        return ModelFamily.GPT
-    elif "llama" in model_name:
-        return ModelFamily.LLAMA
-    elif "gemini" in model_name:
-        return ModelFamily.GEMINI
-    elif "claude" in model_name:
-        return ModelFamily.CLAUDE
-    elif "qwen" in model_name:
-        return ModelFamily.QWEN
-    elif "deepseek" in model_name:
-        return ModelFamily.DEEPSEEK
-
-    return ModelFamily.UNKNOWN
-
-
-def get_logit_bias(model_name: str) -> Dict[str, float]:
-    """Get the appropriate logit bias dictionary for the given model."""
-    family = get_model_family(model_name)
-    return MODEL_LOGIT_BIASES.get(family, {})
 
 
 @dataclass
@@ -293,7 +239,9 @@ class ParallelBeamSearch:
         self._progress_timeout = 300  # 5 minutes timeout
 
         if self.resume_version:
-            if not self.resume_heads or len(self.resume_heads) != config.beam_width:
+            if not self.resume_heads:
+                raise ValueError("Beam resume requires at least one saved head.")
+            if len(self.resume_heads) != config.beam_width:
                 print(
                     f"Number of resume heads ({len(self.resume_heads) if self.resume_heads else 0}) "
                     f"doesn't match beam width ({config.beam_width})"
@@ -314,6 +262,7 @@ class ParallelBeamSearch:
         self.logger.start()
 
         self._monitor_task = None
+        self._progress_monitor_task = None
         self._monitoring_active = True
 
         # Create beam groups
@@ -340,14 +289,14 @@ class ParallelBeamSearch:
             raise ValueError(f"No metadata found for version {self.version}")
 
         # Check model compatibility
-        if self.api_factory.model + "\n" not in metadata.get("version_description"):
+        if self.api_factory.model != metadata.get("model"):
             raise ValueError(
                 f"Model mismatch: Version uses {metadata.get('model')}, "
                 f"but current config uses {self.api_factory.model}"
             )
 
         # Check other relevant configuration parameters
-        if "beam" not in metadata.get("version_description", "").lower():
+        if "beam" not in (metadata.get("version_description") or "").lower():
             raise ValueError(f"Version {self.version} is not from a beam search run")
 
     def _validate_instance_count(self, total_instances: int, beam_width: int):
@@ -428,10 +377,10 @@ class ParallelBeamSearch:
         )
         return sorted_programs[:k]
 
-    async def _generate_group_candidates(self, group, iteration):
+    async def _generate_group_candidates(self, group):
         """Generate candidates for a single beam group with proper error handling"""
         try:
-            if iteration == 0 and not self.resume_version:
+            if group.current_program is None and not self.resume_version:
                 state = self.config.initial_state
                 group.evaluator.instances[0].reset(state)
                 entities = group.evaluator.instances[0].namespace.get_entities()
@@ -469,42 +418,33 @@ class ParallelBeamSearch:
                 print(f"No candidates generated for group {group.group_id}")
 
             return result
-        except Exception as e:
-            print(
-                f"Error generating candidates for group {group.group_id}: {e}",
-                exc_info=True,
-            )
+        except Exception:
+            logger.exception("Error generating candidates for group %s", group.group_id)
             return []
 
     async def _update_beam_groups(self, best_programs):
-        """Update beam groups with proper connection handling"""
-        update_tasks = []
-        try:
-            with self.db_client.get_connection() as conn:
-                for group, program in zip(self.beam_groups, best_programs):
-                    if program:
-                        update_tasks.append(
-                            self._update_single_group(conn, group, program)
-                        )
+        """Commit one depth before publishing any updated beam heads."""
+        updates = []
+        with self.db_client.get_connection() as conn, conn, closing(conn.cursor()) as cur:
+            for group, program in zip(self.beam_groups, best_programs):
+                program_id, created_at = self._insert_program(
+                    cur, program, sqlite=isinstance(conn, sqlite3.Connection)
+                )
+                updates.append(
+                    (group, program, copy.deepcopy(program.conversation), program_id, created_at)
+                )
 
-                if update_tasks:
-                    await asyncio.gather(*update_tasks)
+        for group, program, conversation, program_id, created_at in updates:
+            program.id = program_id
+            program.created_at = created_at
+            program.depth = self.current_depth * 2
+            group.current_program = program
+            group.current_state = program.state
+            group.current_conversation = conversation
+        self.current_depth += 1
+        self.logger.update_progress()
 
-            self.current_depth += 1
-            self.logger.update_progress()
-        except Exception as e:
-            logger.error(f"Error updating beam groups: {e}")
-            raise
-
-    async def _create_program(self, cur, program: Program) -> Optional[int]:
-        """Create a new program entry in the database using the provided cursor.
-
-        Args:
-            cur: Database cursor from the connection
-            program: Program object to store
-        Returns:
-            int: The ID of the created program
-        """
+    def _insert_program(self, cur, program: Program, *, sqlite: bool):
         query = """
             INSERT INTO programs (
                 code, value, visits, parent_id, state_json, conversation_json,
@@ -519,103 +459,64 @@ class ParallelBeamSearch:
             RETURNING id, created_at;
         """
 
-        try:
-            # Prepare values with proper null handling
-            cur.execute(
-                query,
-                (
-                    program.code,
-                    program.value,
-                    0,  # visits starts at 0
-                    program.parent_id,
-                    program.state.to_raw() if program.state else None,
-                    json.dumps(program.conversation.dict()),
-                    getattr(program, "completion_token_usage", None),
-                    getattr(program, "prompt_token_usage", None),
-                    getattr(program, "token_usage", None),
-                    getattr(program, "response", None),
-                    getattr(program, "holdout_value", None),
-                    getattr(program, "raw_reward", None),
-                    self.version,
-                    self.version_description,
-                    getattr(program, "model", None),
-                    json.dumps(getattr(program, "meta", {})),
-                    json.dumps(getattr(program, "achievements", [])),
-                    getattr(program, "instance", None),
-                    program.depth / 2,  # Maintain the depth division from original
-                    getattr(program, "advantage", None),
-                    getattr(program, "ticks", None),
-                ),
-            )
-
-            # Get the inserted program's ID and created_at timestamp
-            id, created_at = cur.fetchone()
-
-            # Update the program object
-            program.id = id
-            program.created_at = created_at
-
-            return id
-
-        except Exception as e:
-            logger.error(f"Error creating program in database: {e}")
-            # Let the error propagate up to be handled by the connection context
-            raise
-
-    async def _update_single_group(self, conn, group, program):
-        """Update a single beam group using provided connection"""
-        try:
-            group.current_program = program
-            group.current_state = program.state
-            group.current_conversation = copy.deepcopy(program.conversation)
-            program.depth = self.current_depth * 2
-
-            # Use the provided connection
-            with conn.cursor() as cur:
-                # Your program creation SQL here
-                await self._create_program(cur, program)
-
-        except Exception as e:
-            logger.error(f"Error updating group {group.group_id}: {e}")
-            raise
+        cur.execute(
+            query.replace("%s", "?") if sqlite else query,
+            (
+                program.code,
+                program.value,
+                0,
+                program.parent_id,
+                program.state.to_raw() if program.state else None,
+                json.dumps(program.conversation.model_dump()),
+                program.completion_token_usage,
+                program.prompt_token_usage,
+                program.token_usage,
+                program.response,
+                program.holdout_value,
+                program.raw_reward,
+                self.version,
+                self.version_description,
+                program.model,
+                json.dumps(program.meta),
+                json.dumps(program.achievements),
+                program.instance,
+                self.current_depth,
+                program.advantage,
+                program.ticks,
+            ),
+        )
+        program_id, created_at = cur.fetchone()
+        if isinstance(created_at, str):
+            created_at = datetime.fromisoformat(created_at)
+        return program_id, created_at
 
     async def _run_beam_iteration(self, n_iterations: int):
         """Run beam search iterations with improved monitoring"""
         monitor_task = asyncio.create_task(self._monitor_progress())
+        tasks = []
 
         try:
-            for iteration in range(n_iterations * 5):
+            for iteration in range(max(0, n_iterations - self.current_depth) * 5):
+                if self.current_depth >= n_iterations:
+                    break
                 iteration_start = time.time()
                 logger.info(f"Starting iteration {iteration}")
 
-                # Generate and evaluate candidates in parallel
                 all_programs = []
-                tasks = []
-
-                # Create individual tasks for each group
-                for group in self.beam_groups:
-                    task = asyncio.create_task(
-                        self._generate_group_candidates(group, iteration)
+                tasks = [
+                    asyncio.create_task(
+                        asyncio.wait_for(
+                            self._generate_group_candidates(group), timeout=240
+                        )
                     )
-                    tasks.append(task)
-
-                # Wait for tasks with individual timeouts
-                for task in tasks:
-                    try:
-                        # Wait for each task individually with timeout
-                        programs = await asyncio.wait_for(task, timeout=240)
-                        if programs:
-                            all_programs.extend(programs)
-                    except asyncio.TimeoutError:
-                        task.cancel()  # Cancel timed out tasks
-                        try:
-                            await task  # Wait for cancellation to complete
-                        except asyncio.CancelledError:
-                            pass
-                        continue
-                    except Exception as e:
-                        print(f"Error in generation task: {e}")
-                        continue
+                    for group in self.beam_groups
+                ]
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                for group, result in zip(self.beam_groups, results):
+                    if isinstance(result, BaseException):
+                        logger.warning("Beam group %s failed: %r", group.group_id, result)
+                    elif result:
+                        all_programs.extend(result)
 
                 # Update progress tracking
                 self._last_progress_time = time.time()
@@ -654,24 +555,10 @@ class ParallelBeamSearch:
                     f"Iteration {iteration} completed in {iteration_time:.2f} seconds"
                 )
 
-                if self.current_depth > n_iterations:
-                    return
-
-        except Exception as e:
-            print(f"Error during beam search: {str(e)}", exc_info=True)
-            raise
         finally:
-            # Cancel monitor task
-            monitor_task.cancel()
-            try:
-                await monitor_task
-            except asyncio.CancelledError:
-                pass
-
-            # Cancel any remaining tasks
-            for task in asyncio.all_tasks():
-                if task is not asyncio.current_task():
-                    task.cancel()
+            for task in (monitor_task, *tasks):
+                task.cancel()
+            await asyncio.gather(monitor_task, *tasks, return_exceptions=True)
 
     async def search(self, n_iterations: int):
         """Run parallel beam search with resume support"""
@@ -692,6 +579,11 @@ class ParallelBeamSearch:
     async def cleanup(self):
         """Clean up resources"""
         try:
+            await self.stop_monitors()
+            monitors = [group.beam._monitor_task for group in self.beam_groups]
+            for task in monitors:
+                task.cancel()
+            await asyncio.gather(*monitors, return_exceptions=True)
             self.logger.stop()
             for group in self.beam_groups:
                 if hasattr(group.evaluator, "logger"):

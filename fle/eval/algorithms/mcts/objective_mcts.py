@@ -47,6 +47,7 @@ class ObjectiveMCTS(MCTS):
         presence_penalty=0,
         frequency_penalty=0,
         objective_model: str = "ft:gpt-4o-mini-2024-07-18:paperplane-ai:plans-tree:AcZ8gHSo",
+        error_penalty=10,
     ):
         self.logit_bias = logit_bias
         self.objective_tree_sampler = ObjectiveTreeSampler(
@@ -64,6 +65,7 @@ class ObjectiveMCTS(MCTS):
             version_description,
             presence_penalty,
             frequency_penalty,
+            error_penalty=error_penalty,
         )
 
     async def _get_objectives(self, conversation: Conversation) -> List[str]:
@@ -313,7 +315,9 @@ class ObjectiveMCTS(MCTS):
 
         for iteration in range(n_iterations):
             print(f"Starting iteration {iteration}")
-            await self.run_iteration(samples_per_iteration, skip_failures)
+            await self.run_iteration(
+                samples_per_iteration, skip_failures, iteration, n_iterations
+            )
             self.evaluator.logger.update_progress()
 
     @tenacity.retry(
@@ -321,9 +325,12 @@ class ObjectiveMCTS(MCTS):
         wait=wait_exponential(multiplier=1, min=1, max=4),
         stop=tenacity.stop_after_attempt(3),
     )
-    async def run_iteration(self, samples_per_iteration, skip_failures):
+    async def run_iteration(
+        self, samples_per_iteration, skip_failures, iteration=0, n_iterations=1
+    ):
         """Run a single MCTS iteration with retries for concurrent operations"""
         try:
+            self.evaluator.set_iteration(iteration, n_iterations)
             parent = await self.sampler.sample_parent(version=self.version)
             if parent:
                 start_state = parent.state

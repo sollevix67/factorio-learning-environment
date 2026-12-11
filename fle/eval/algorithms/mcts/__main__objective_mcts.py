@@ -15,7 +15,7 @@ from fle.agents.formatters.conversation_formatter_abc import (
 )
 from fle.agents.llm.api_factory import APIFactory
 from fle.commons.cluster_ips import get_local_container_ips
-from fle.commons.db_client import DBClient
+from fle.commons.db_client import create_db_client
 from fle.commons.models.conversation import Conversation
 from fle.commons.models.game_state import GameState
 from fle.commons.models.message import Message
@@ -82,7 +82,7 @@ async def create_seed_programs(
         if not game_state:
             continue
 
-        objective, response = plan_sampler(instance, game_state)
+        objective, response = await plan_sampler(instance, game_state)
         if len(objective) < 100:
             continue
 
@@ -169,7 +169,7 @@ async def get_seed_programs(
             if not game_state:
                 continue
 
-            objective, response = plan_sampler(instance, game_state)
+            objective, response = await plan_sampler(instance, game_state)
 
             if len(objective) < 100:
                 continue
@@ -244,13 +244,8 @@ async def main():
 
     # Initialize components
     llm = APIFactory(CONFIG["model"])
-    db_client = DBClient(
+    db_client = await create_db_client(
         max_conversation_length=CONFIG["max_conv_len"],
-        host=os.getenv("SKILLS_DB_HOST"),
-        port=os.getenv("SKILLS_DB_PORT"),
-        dbname=os.getenv("SKILLS_DB_NAME"),
-        user=os.getenv("SKILLS_DB_USER"),
-        password=os.getenv("SKILLS_DB_PASSWORD"),
     )
 
     # Sampler

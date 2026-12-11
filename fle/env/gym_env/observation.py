@@ -76,6 +76,9 @@ class Observation:
             inventory[item["type"]] = item["quantity"]
 
         # Convert research state
+        research_data = obs_dict.get("research", {})
+        current_research = research_data.get("current_research")
+        progress = research_data.get("progress")
         research = ResearchState(
             technologies={
                 tech["name"]: TechnologyState(
@@ -90,16 +93,14 @@ class Observation:
                         item["item"]: item["amount"] for item in tech["ingredients"]
                     },
                 )
-                for tech in obs_dict.get("research", {}).get("technologies", [])
+                for tech in research_data.get("technologies", [])
             },
-            current_research=obs_dict.get("research", {}).get("current_research"),
-            research_progress=obs_dict.get("research", {}).get(
-                "research_progress", 0.0
-            ),
-            research_queue=obs_dict.get("research", {}).get("research_queue", []),
+            current_research=None if current_research in ("", "None") else current_research,
+            research_progress=research_data.get("research_progress") or 0.0,
+            research_queue=research_data.get("research_queue", []),
             progress={
                 item["name"]: item["value"]
-                for item in obs_dict.get("research", {}).get("progress", [])
+                for item in (progress if progress and progress != "None" else [])
             },
         )
 
@@ -252,17 +253,13 @@ class Observation:
                     }
                     for tech in self.research.technologies.values()
                 ],
-                "current_research": self.research.current_research
-                if self.research.current_research is not None
-                else "None",
-                "research_progress": self.research.research_progress,
+                "current_research": self.research.current_research or "",
+                "research_progress": self.research.research_progress or 0.0,
                 "research_queue": self.research.research_queue,
                 "progress": [
                     {"name": name, "value": value}
-                    for name, value in self.research.progress.items()
-                ]
-                if self.research.progress
-                else "None",
+                    for name, value in (self.research.progress or {}).items()
+                ],
             },
             "game_info": {
                 "tick": self.game_info.tick,

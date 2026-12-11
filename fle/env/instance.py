@@ -471,7 +471,7 @@ class FactorioInstance:
         print(f"Connected to {address} client at tcp/{tcp_port}.")
         return rcon_client, address
 
-    def eval_with_error(self, expr, agent_idx=0, timeout=60):
+    def eval_with_error(self, expr, agent_idx=0, timeout=60, *, action_info=None):
         """Evaluate an expression and retire an instance once an action times out."""
         with self._evaluation_lock:
             self.rcon_client.ensure_usable()
@@ -492,6 +492,13 @@ class FactorioInstance:
                         result = namespace.eval_with_timeout(expr)
                     finally:
                         sys.settrace(None)
+                    if action_info is not None:
+                        sleep_tool = self.controllers.get("sleep")
+                        result = (
+                            result,
+                            namespace._evaluation_failed,
+                            sleep_tool.get_step_sleep_duration() if sleep_tool else 0.0,
+                        )
                 except BaseException as error:
                     future.set_exception(error)
                 else:
@@ -509,23 +516,38 @@ class FactorioInstance:
                 done, _ = wait([future], timeout=remaining)
                 if done:
                     try:
-                        return future.result()
+                        result = future.result()
                     except _ActionDeadlineReached:
                         pass
+                    else:
+                        if action_info is not None:
+                            result, failed, sleep_duration = result
+                            action_info.update(
+                                error_occurred=failed, sleep_duration=sleep_duration
+                            )
+                        return result
 
                 self.rcon_client.expire()
                 raise EvaluationTimeout(f"Evaluation timed out after {timeout}s")
             finally:
                 self.rcon_client.action_deadline = None
 
-    def eval(self, expr, agent_idx=0, timeout=60, *, raise_timeout=False):
+    def eval(
+        self, expr, agent_idx=0, timeout=60, *, raise_timeout=False, action_info=None
+    ):
         "Evaluate several lines of input, returning the result of the last line with a timeout"
         ctime = time.time()
+        if action_info is not None:
+            action_info.update(error_occurred=False, sleep_duration=0.0)
         try:
-            response = self.eval_with_error(expr, agent_idx, timeout)
+            response = self.eval_with_error(
+                expr, agent_idx, timeout, action_info=action_info
+            )
         except EvaluationTimeout:
             if raise_timeout:
                 raise
+            if action_info is not None:
+                action_info["error_occurred"] = True
             # Capture partial output from namespace.logging_results
             partial_output = self._extract_partial_output(agent_idx)
             timeout_msg = f"Error: Evaluation timed out after {timeout}s"
@@ -535,6 +557,8 @@ class FactorioInstance:
                 )
             response = (-1, "", timeout_msg)
         except Exception as e:
+            if action_info is not None:
+                action_info["error_occurred"] = True
             message = str(e).replace("\\n", "")
             response = (-1, "", f"{message}".strip())
         ntime = time.time()

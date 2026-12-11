@@ -7,7 +7,7 @@ import sqlite3
 import statistics
 import threading
 from abc import ABC
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -53,7 +53,36 @@ def get_sqlite_exceptions():
     return (sqlite3.OperationalError, sqlite3.InterfaceError, sqlite3.DatabaseError)
 
 
+def _sqlite_is_locked(error: BaseException) -> bool:
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    code = getattr(error, "sqlite_errorcode", None)
+    if code is not None:
+        return (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    return str(error).startswith(
+        ("database is locked", "database table is locked", "database schema is locked")
+    )
+
+
+def _parse_resume_row(row):
+    if row is None:
+        return None, None, None, None
+    state, conversation, program_id, depth = row
+    return (
+        GameState.parse_raw(state)
+        if isinstance(state, str)
+        else GameState.parse(state),
+        Conversation.parse_raw(
+            json.loads(conversation) if isinstance(conversation, str) else conversation
+        ),
+        program_id,
+        int(depth),
+    )
+
+
 class DBClient(ABC):
+    _parameter = "%s"
+
     def __init__(
         self,
         max_conversation_length: int = 20,
@@ -82,93 +111,42 @@ class DBClient(ABC):
         pass
 
     async def get_beam_heads(self, version: int, beam_width: int) -> List[Program]:
-        """Get the highest value programs across all depths for a given version."""
-        try:
-            with self.get_connection() as conn:
-                with conn.cursor(cursor_factory=DictCursor) as cur:
-                    # Use a CTE to get diverse set of programs
-                    cur.execute(
-                        """
-                        WITH ProgramsByDepth AS (
-                            SELECT DISTINCT ON (depth) *
-                            FROM programs
-                            WHERE version = %s
-                            AND state_json IS NOT NULL
-                            AND value IS NOT NULL
-                            ORDER BY depth, value DESC
-                        )
-                        SELECT * FROM (
-                            SELECT * FROM ProgramsByDepth
-                            ORDER BY value DESC
-                            LIMIT %s
-                        ) as depth_diverse
-                        UNION DISTINCT
-                        SELECT * FROM (
-                            SELECT * FROM programs
-                            WHERE version = %s
-                            AND state_json IS NOT NULL
-                            AND value IS NOT NULL
-                            ORDER BY value DESC
-                            LIMIT %s
-                        ) as value_focused
-                        ORDER BY value DESC
-                        LIMIT %s
-                    """,
-                        (version, beam_width, version, beam_width * 2, beam_width),
-                    )
-
-                    results = cur.fetchall()
-                    if not results:
-                        logger.warning(f"No programs found for version {version}")
-                        return []
-
-                    programs = [Program.from_row(dict(row)) for row in results]
-                    depths = [p.depth for p in programs]
-                    logger.info(
-                        f"Found {len(programs)} beam heads for version {version} - {depths}"
-                    )
-                    return programs
-        except Exception as e:
-            logger.error(f"Error fetching beam heads: {e}", exc_info=True)
-            return []
+        """Return the selected programs at the last committed beam depth."""
+        rows = await self.execute_query(
+            f"""
+            WITH evaluated AS (
+                SELECT * FROM programs
+                WHERE version = {self._parameter}
+                  AND state_json IS NOT NULL AND value IS NOT NULL
+            )
+            SELECT * FROM evaluated WHERE depth = (SELECT MAX(depth) FROM evaluated)
+            ORDER BY value DESC, id
+            LIMIT {self._parameter}
+            """,
+            (version, beam_width),
+        )
+        return [Program.from_row(row) for row in rows]
 
     async def version_exists(self, version: int) -> bool:
         """Check if a version exists in the database"""
-        try:
-            with self.get_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        SELECT EXISTS(
-                            SELECT 1 FROM programs WHERE version = %s
-                        )
-                    """,
-                        (version,),
-                    )
-                    return cur.fetchone()[0]
-        except Exception as e:
-            print(f"Error checking version existence: {e}")
-            return False
+        return bool(
+            await self.execute_query(
+                f"SELECT 1 FROM programs WHERE version = {self._parameter} LIMIT 1",
+                (version,),
+            )
+        )
 
     async def get_version_metadata(self, version: int) -> dict:
         """Get metadata for a specific version"""
-        try:
-            with self.get_connection() as conn:
-                with conn.cursor(cursor_factory=DictCursor) as cur:
-                    cur.execute(
-                        """
-                        SELECT DISTINCT version_description, model
-                        FROM programs 
-                        WHERE version = %s
-                        LIMIT 1
-                    """,
-                        (version,),
-                    )
-                    result = cur.fetchone()
-                    return dict(result) if result else {}
-        except Exception as e:
-            print(f"Error fetching version metadata: {e}")
-            return {}
+        rows = await self.execute_query(
+            f"""
+            SELECT version_description, model FROM programs
+            WHERE version = {self._parameter}
+            ORDER BY depth DESC, id DESC LIMIT 1
+            """,
+            (version,),
+        )
+        return rows[0] if rows else {}
 
     @tenacity.retry(
         retry=retry_if_exception_type(get_postgres_exceptions()),
@@ -473,29 +451,20 @@ class DBClient(ABC):
         try:
             # Get most recent successful program to resume from
             query = """
-            SELECT * FROM programs 
+            SELECT state_json, conversation_json, id, depth FROM programs
             WHERE version = %s
             AND state_json IS NOT NULL
             AND value IS NOT NULL
-            -- AND meta->>'process_id' = %s::text
+            AND meta::jsonb->>'process_id' = %s::text
             AND instance = %s
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, id DESC
             LIMIT 1
             """
 
             with self.get_connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute(query, (resume_version, process_id, agent_idx))
-                    results = cur.fetchall()
-            if not results:
-                print(f"No valid programs found for version {resume_version} ")
-                return None, None, None, None
-
-            # Choose a program to resume from
-            program = Program.from_row(
-                dict(zip([desc[0] for desc in cur.description], results[0]))
-            )
-            return program.state, program.conversation, program.id, program.depth
+                    return _parse_resume_row(cur.fetchone())
 
         except Exception as e:
             print(f"Error getting resume state: {e}")
@@ -558,6 +527,8 @@ class PostgresDBClient(DBClient):
 
 
 class SQLliteDBClient(DBClient):
+    _parameter = "?"
+
     def __init__(
         self,
         max_conversation_length: int = 20,
@@ -571,13 +542,8 @@ class SQLliteDBClient(DBClient):
         self.database_file = self.db_config.get("database_file")
 
     async def initialize(self):
-        """Initialize the connection pool"""
-        if self._pool is None:
-            async with self._lock:
-                if self._pool is None:  # Double check pattern
-                    self._pool = ThreadedConnectionPool(
-                        self.min_connections, self.max_connections, **self.db_config
-                    )
+        """Initialize or upgrade the local database schema."""
+        create_default_sqlite_db(self.database_file)
 
     @contextmanager
     def get_connection(self):
@@ -619,108 +585,82 @@ class SQLliteDBClient(DBClient):
         try:
             # Get most recent successful program to resume from
             query = """
-            SELECT * FROM programs 
+            SELECT state_json, conversation_json, id, depth FROM programs
             WHERE version = ?
             AND state_json IS NOT NULL
             AND value IS NOT NULL
             AND json_extract(meta, '$.process_id') = ?
             AND instance = ?
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, id DESC
             LIMIT 1
             """
 
             with self.get_connection() as conn:
                 cur = conn.cursor()
                 cur.execute(query, (resume_version, process_id, agent_idx))
-                results = cur.fetchall()
-
-            if not results:
-                print(f"No valid programs found for version {resume_version}")
-                return None, None, None, None
-            resulting_program_dict = dict(
-                zip([desc[0] for desc in cur.description], results[0])
-            )
-            # make meta, state_json achievements_json and conversation_json table a dict
-            resulting_program_dict["meta"] = json.loads(resulting_program_dict["meta"])
-            resulting_program_dict["achievements_json"] = json.loads(
-                resulting_program_dict["achievements_json"]
-            )
-            resulting_program_dict["conversation_json"] = json.loads(
-                resulting_program_dict["conversation_json"]
-            )
-            resulting_program_dict["state_json"] = json.loads(
-                resulting_program_dict["state_json"]
-            )
-            # Choose a program to resume from
-            program = Program.from_row(resulting_program_dict)
-            return program.state, program.conversation, program.id, program.depth
+                return _parse_resume_row(cur.fetchone())
 
         except Exception as e:
             print(f"Error getting resume state: {e}")
             return None, None, None, None
 
     @tenacity.retry(
-        retry=retry_if_exception_type(get_sqlite_exceptions()),
-        wait=wait_random_exponential(multiplier=1, min=4, max=10),
+        retry=tenacity.retry_if_exception(_sqlite_is_locked),
+        wait=wait_random_exponential(multiplier=0.1, max=1),
+        stop=tenacity.stop_after_attempt(3),
+        reraise=True,
     )
     async def create_program(self, program: Program) -> Program:
-        """Create a new program, now with connection management"""
-        try:
-            with self.get_connection() as conn:
-                cur = conn.cursor()
+        """Persist a program and return its assigned identity."""
+        with self.get_connection() as conn, conn:
+            cur = conn.cursor()
 
-                # Insert the program data
-                cur.execute(
-                    """
-                    INSERT INTO programs (code, value, visits, parent_id, state_json, conversation_json, 
-                                          completion_token_usage, prompt_token_usage, token_usage, response, 
-                                          holdout_value, raw_reward, version, version_description, model, meta, 
-                                          achievements_json, instance, depth, advantage, ticks, timing_metrics_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            cur.execute(
+                """
+                INSERT INTO programs (code, value, visits, parent_id, state_json, conversation_json,
+                                      completion_token_usage, prompt_token_usage, token_usage, response,
+                                      holdout_value, raw_reward, version, version_description, model, meta,
+                                      achievements_json, instance, depth, advantage, ticks, timing_metrics_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                    (
-                        program.code,
-                        program.value,
-                        0,  # Assuming visits is initially set to 0
-                        program.parent_id,
-                        program.state.to_raw() if program.state else None,
-                        json.dumps(program.conversation.dict()),
-                        program.completion_token_usage,
-                        program.prompt_token_usage,
-                        program.token_usage,
-                        program.response,
-                        program.holdout_value,
-                        program.raw_reward,
-                        program.version,
-                        program.version_description,
-                        program.model,
-                        json.dumps(program.meta),
-                        json.dumps(program.achievements),
-                        program.instance,
-                        program.depth / 2,
-                        program.advantage,
-                        program.ticks,
-                        json.dumps(program.timing_metrics)
-                        if program.timing_metrics
-                        else None,
-                    ),
-                )
-
-                # Get the last inserted row ID
-                program.id = cur.lastrowid
-
-                # Retrieve the created_at timestamp
-                cur.execute(
-                    "SELECT created_at FROM programs WHERE id = ?", (program.id,)
-                )
-                program.created_at = cur.fetchone()[0]
-                conn.commit()
-                # Return the updated program object
-                return program
-        except Exception as e:
-            conn.rollback()
-            print(f"Error creating program: {e}")
-            raise e
+                (
+                    program.code,
+                    program.value,
+                    0,
+                    program.parent_id,
+                    program.state.to_raw() if program.state else None,
+                    json.dumps(program.conversation.model_dump()),
+                    program.completion_token_usage,
+                    program.prompt_token_usage,
+                    program.token_usage,
+                    program.response,
+                    program.holdout_value,
+                    program.raw_reward,
+                    program.version,
+                    program.version_description,
+                    program.model,
+                    json.dumps(program.meta),
+                    json.dumps(program.achievements),
+                    program.instance,
+                    program.depth / 2,
+                    program.advantage,
+                    program.ticks,
+                    json.dumps(
+                        [
+                            metric.model_dump(mode="json")
+                            for metric in program.timing_metrics
+                        ]
+                    )
+                    if program.timing_metrics
+                    else None,
+                ),
+            )
+            program_id = cur.lastrowid
+            cur.execute("SELECT created_at FROM programs WHERE id = ?", (program_id,))
+            created_at = cur.fetchone()[0]
+        program.id = program_id
+        program.created_at = created_at
+        return program
 
     async def execute_query(
         self, query: str, params: tuple = None
@@ -742,15 +682,15 @@ class SQLliteDBClient(DBClient):
 
 
 def create_default_sqlite_db(db_file: str) -> None:
-    """Create SQLite database with required schema if it doesn't exist"""
+    """Create or upgrade the SQLite programs table."""
     db_path = Path(db_file)
 
     # Create directory if it doesn't exist
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Create database and table if they don't exist
-    conn = sqlite3.connect(db_file)
-    try:
+    with closing(sqlite3.connect(db_file)) as conn, conn:
+        # Serialize the schema check and upgrade when several workers start together.
+        conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
 
         # Check if programs table exists
@@ -789,11 +729,11 @@ def create_default_sqlite_db(db_file: str) -> None:
                     timing_metrics_json TEXT
                 )
             """)
-            conn.commit()
-            print("SQLite database schema created successfully!")
-
-    finally:
-        conn.close()
+        elif not any(
+            column[1] == "timing_metrics_json"
+            for column in cursor.execute("PRAGMA table_info(programs)")
+        ):
+            cursor.execute("ALTER TABLE programs ADD COLUMN timing_metrics_json TEXT")
 
 
 def create_default_postgres_db(**db_config) -> None:

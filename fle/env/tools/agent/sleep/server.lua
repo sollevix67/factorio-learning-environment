@@ -1,10 +1,10 @@
-storage.actions.sleep = function(seconds)
-    -- Always add ticks as if running at standard 60 ticks/second
-    local standard_ticks = seconds * 60
-    
-    if standard_ticks > 0 then
-        storage.elapsed_ticks = storage.elapsed_ticks + standard_ticks
+storage.actions.sleep = function(start_tick, ticks)
+    if start_tick == nil then
+        return game.tick
     end
-    
-    return game.tick
+    if game.tick - start_tick < ticks then
+        return false
+    end
+    storage.elapsed_ticks = storage.elapsed_ticks + ticks
+    return true
 end

@@ -116,6 +116,12 @@ class BaseConfig:
     error_penalty: float = -10
 
 
+PLAN_PROMPT_DIR = (
+    Path(__file__).resolve().parents[4]
+    / "data" / "prompts" / "bottoms_up_prompts" / "finetuning_prompts"
+)
+
+
 @dataclass
 class PlanningConfig(BaseConfig):
     planning_model: str = "claude-3-5-sonnet-20241022"
@@ -125,18 +131,10 @@ class PlanningConfig(BaseConfig):
     objective_model: str = (
         "ft:gpt-4o-2024-08-06:paperplane-ai:fact-self-gen-planning:AQzcPI91"
     )
-    step_executor_prompt_path: Path = Path(
-        "../../../data/prompts/bottoms_up_prompts/finetuning_prompts/step_supervised"
-    )
-    step_generator_prompt_path: Path = Path(
-        "../../../data/prompts/bottoms_up_prompts/finetuning_prompts/step_generator"
-    )
-    step_judge_prompt_path: Path = Path(
-        "../../../data/prompts/bottoms_up_prompts/finetuning_prompts/step_judge"
-    )
-    example_plan_prompt_path: Path = Path(
-        "../../../data/prompts/bottoms_up_prompts/finetuning_prompts/executor_plan"
-    )
+    step_executor_prompt_path: Path = PLAN_PROMPT_DIR / "step_supervised"
+    step_generator_prompt_path: Path = PLAN_PROMPT_DIR / "step_generator"
+    step_judge_prompt_path: Path = PLAN_PROMPT_DIR / "step_judge"
+    example_plan_prompt_path: Path = PLAN_PROMPT_DIR / "executor_plan"
     max_steps_per_objective: int = 8
     number_of_steps_for_judge: int = 3
     n_parallel: int = 8
@@ -241,9 +239,9 @@ class MCTSFactory:
         raise ValueError(f"Unknown MCTS type: {config.mcts_type}")
 
     def _create_mcts(self, config: BaseConfig):
-        from eval.algorithms.mcts import MCTS
-        from eval.algorithms.mcts import ParallelMCTS
-        from eval.algorithms.mcts import ParallelMCTSConfig
+        from .mcts import MCTS
+        from .parallel_mcts import ParallelMCTS
+        from .parallel_mcts_config import ParallelMCTSConfig
 
         mcts_config = ParallelMCTSConfig(
             n_parallel=config.n_parallel,
@@ -267,7 +265,7 @@ class MCTSFactory:
         )
 
     def _create_chunked_mcts(self, config: ChunkedConfig):
-        from .mcts import ChunkedMCTS
+        from .chunked_mcts import ChunkedMCTS
         from .parallel_mcts import ParallelMCTS
         from .parallel_mcts_config import ParallelMCTSConfig
         from fle.agents.formatters.conversation_formatter_abc import (
@@ -301,9 +299,9 @@ class MCTSFactory:
         )
 
     def _create_objective_mcts(self, config: ObjectiveConfig):
-        from eval.algorithms.mcts import ObjectiveMCTS
-        from eval.algorithms.mcts import ParallelMCTS
-        from eval.algorithms.mcts import ParallelMCTSConfig
+        from .objective_mcts import ObjectiveMCTS
+        from .parallel_mcts import ParallelMCTS
+        from .parallel_mcts_config import ParallelMCTSConfig
         from fle.agents.formatters.conversation_formatter_abc import (
             StructurePreservingFormatter,
         )
@@ -336,9 +334,9 @@ class MCTSFactory:
         )
 
     def _create_planning_mcts(self, config: PlanningConfig):
-        from eval.algorithms.mcts import PlanningMCTS
-        from eval.algorithms.mcts import ParallelPlanningMCTS
-        from eval.algorithms.mcts import ParallelMCTSConfig
+        from .planning_mcts import PlanningMCTS
+        from .parallel_planning_mcts import ParallelPlanningMCTS
+        from .parallel_mcts_config import ParallelMCTSConfig
 
         game_state = GameState.from_instance(self.instances[0])
         mcts_config = ParallelMCTSConfig(
@@ -426,19 +424,19 @@ class MCTSFactory:
         )
         parser.add_argument(
             "--step-executor-prompt-path",
-            default="../../prompts/bottoms_up_prompts/finetuning_prompts/step_supervised",
+            default=PlanningConfig.step_executor_prompt_path,
         )
         parser.add_argument(
             "--step-generator-prompt-path",
-            default="../../prompts/bottoms_up_prompts/finetuning_prompts/step_generator",
+            default=PlanningConfig.step_generator_prompt_path,
         )
         parser.add_argument(
             "--step-judge-prompt-path",
-            default="../../prompts/bottoms_up_prompts/finetuning_prompts/step_judge",
+            default=PlanningConfig.step_judge_prompt_path,
         )
         parser.add_argument(
             "--example-plan-prompt-path",
-            default="../../prompts/bottoms_up_prompts/finetuning_prompts/executor_plan",
+            default=PlanningConfig.example_plan_prompt_path,
         )
 
         args = parser.parse_args()
@@ -734,7 +732,7 @@ class MCTSFactory:
     ):
         """Save the run configuration to a JSON file"""
         runs_dir = Path(f"runs/{config.version}")
-        runs_dir.mkdir(exist_ok=True)
+        runs_dir.mkdir(parents=True, exist_ok=True)
 
         # Convert configs to dictionaries, excluding complex objects
         config_dict = {

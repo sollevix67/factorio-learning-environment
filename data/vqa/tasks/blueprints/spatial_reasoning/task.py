@@ -17,7 +17,6 @@ from data.vqa.common_solvers import (
     attach_bounding_box,
 )
 
-from data.vqa.hook import VQAPairsHook
 from inspect_ai import eval
 
 """
@@ -122,7 +121,6 @@ if __name__ == "__main__":
         model=model,
         limit=2,
         log_dir="../../logs",
-        hooks=[VQAPairsHook()],
     )
 
     # Print some generated questions
@@ -144,7 +142,6 @@ if __name__ == "__main__":
         model=model,
         limit=2,
         log_dir="../../logs",
-        hooks=[VQAPairsHook()],
     )
 
     # Print

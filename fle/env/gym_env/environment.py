@@ -33,9 +33,28 @@ np.bool8 = np.dtype(np.bool)
 
 class AllCharText(gym.spaces.Text):
     def __init__(self, max_length: int):
-        # Use all printable characters except whitespace (or include whitespace if needed)
         charset = string.ascii_letters + string.digits + string.punctuation + " \n\t"
         super().__init__(max_length=max_length, min_length=0, charset=charset)
+
+    def contains(self, value):
+        return isinstance(value, str) and len(value) <= self.max_length
+
+
+class ListSequence(spaces.Sequence):
+    def contains(self, value):
+        return super().contains(tuple(value) if isinstance(value, list) else value)
+
+
+class DictionarySpace(spaces.Space):
+    @property
+    def is_np_flattenable(self):
+        return False
+
+    def sample(self, mask=None, probability=None):
+        return {}
+
+    def contains(self, value):
+        return isinstance(value, dict)
 
 
 # Common space objects to reduce code duplication
@@ -57,6 +76,7 @@ class ObsSpaces:
     BOOLEAN = spaces.Discrete(2)  # 0 or 1
 
     # Common item structure with type and quantity
+    ENTITY = DictionarySpace()
     ITEM_WITH_QUANTITY = spaces.Dict(
         {
             "type": SHORT_TEXT,
@@ -124,8 +144,8 @@ class ObsSpaces:
     CRAFTED_ITEM = spaces.Dict(
         {
             "crafted_count": POSITIVE_INT,
-            "inputs": ITEM_WITH_AMOUNT,
-            "outputs": ITEM_WITH_AMOUNT,
+            "inputs": DictionarySpace(),
+            "outputs": DictionarySpace(),
         }
     )
 
@@ -164,19 +184,19 @@ class ObsSpaces:
             "level": POSITIVE_INT,
             "research_unit_count": POSITIVE_INT,
             "research_unit_energy": POSITIVE_FLOAT,
-            "prerequisites": spaces.Sequence(SHORT_TEXT),
-            "ingredients": spaces.Sequence(TECHNOLOGY_INGREDIENT),
+            "prerequisites": ListSequence(SHORT_TEXT),
+            "ingredients": ListSequence(TECHNOLOGY_INGREDIENT),
         }
     )
 
     # Research structure
     RESEARCH = spaces.Dict(
         {
-            "technologies": spaces.Sequence(TECHNOLOGY),
+            "technologies": ListSequence(TECHNOLOGY),
             "current_research": SHORT_TEXT,
             "research_progress": PROGRESS_FLOAT,
-            "research_queue": spaces.Sequence(SHORT_TEXT),
-            "progress": spaces.Sequence(NAME_VALUE_PAIR),
+            "research_queue": ListSequence(SHORT_TEXT),
+            "progress": ListSequence(NAME_VALUE_PAIR),
         }
     )
 
@@ -192,12 +212,12 @@ class ObsSpaces:
     # Flows structure
     FLOWS = spaces.Dict(
         {
-            "input": spaces.Sequence(ITEM_WITH_RATE),
-            "output": spaces.Sequence(ITEM_WITH_RATE),
-            "crafted": spaces.Sequence(CRAFTED_ITEM),
-            "harvested": spaces.Sequence(ITEM_WITH_AMOUNT),
-            "price_list": spaces.Sequence(ITEM_WITH_PRICE),
-            "static_items": spaces.Sequence(ITEM_WITH_VALUE),
+            "input": ListSequence(ITEM_WITH_RATE),
+            "output": ListSequence(ITEM_WITH_RATE),
+            "crafted": ListSequence(CRAFTED_ITEM),
+            "harvested": ListSequence(ITEM_WITH_AMOUNT),
+            "price_list": ListSequence(ITEM_WITH_PRICE),
+            "static_items": ListSequence(ITEM_WITH_VALUE),
         }
     )
 
@@ -205,7 +225,7 @@ class ObsSpaces:
     TASK_VERIFICATION = spaces.Dict(
         {
             "success": BOOLEAN,
-            "meta": spaces.Sequence(KEY_VALUE_PAIR),
+            "meta": ListSequence(KEY_VALUE_PAIR),
         }
     )
 
@@ -230,6 +250,7 @@ class FactorioGymEnv(gym.Env):
         error_penalty: float = 0.0,
         pause_after_action: bool = True,
         enable_vision: bool = True,
+        capture_game_state: bool = True,
     ):
         super().__init__()
 
@@ -239,6 +260,7 @@ class FactorioGymEnv(gym.Env):
         self.instance_speed = instance.get_speed()
         self.pause_after_action = pause_after_action
         self.enable_vision = enable_vision
+        self.capture_game_state = capture_game_state
 
         # Define action space - a dictionary containing agent index and code
         self.action_space = spaces.Dict(
@@ -258,12 +280,10 @@ class FactorioGymEnv(gym.Env):
                 "raw_text": ObsSpaces.LONG_TEXT,
                 # Base64 encoded PNG image of the map (empty string if vision disabled)
                 "map_image": ObsSpaces.VERY_LONG_TEXT,
-                # Entities on the map - now as text representations
-                "entities": spaces.Sequence(
-                    ObsSpaces.LONG_TEXT
-                ),  # Each entity's repr string
+                # Entity fields vary by prototype.
+                "entities": ListSequence(ObsSpaces.ENTITY),
                 # Current inventory state
-                "inventory": spaces.Sequence(ObsSpaces.ITEM_WITH_QUANTITY),
+                "inventory": ListSequence(ObsSpaces.ITEM_WITH_QUANTITY),
                 # Research state
                 "research": ObsSpaces.RESEARCH,
                 # Game information
@@ -277,13 +297,13 @@ class FactorioGymEnv(gym.Env):
                 # Task verification status
                 "task_verification": ObsSpaces.TASK_VERIFICATION,
                 # Messages from other agents
-                "messages": spaces.Sequence(ObsSpaces.MESSAGE),
+                "messages": ListSequence(ObsSpaces.MESSAGE),
                 # Serialized functions
-                "serialized_functions": spaces.Sequence(ObsSpaces.SERIALIZED_FUNCTION),
+                "serialized_functions": ListSequence(ObsSpaces.SERIALIZED_FUNCTION),
                 # Task information and objectives
                 "task_info": ObsSpaces.TASK_INFO,
                 # Character positions for all agents
-                "character_positions": spaces.Sequence(ObsSpaces.CHARACTER_POSITION),
+                "character_positions": ListSequence(ObsSpaces.CHARACTER_POSITION),
             }
         )
 
@@ -292,6 +312,7 @@ class FactorioGymEnv(gym.Env):
         self.last_observation = None
         # Track last message timestamp for each agent
         self.last_message_timestamps = {i: 0.0 for i in range(instance.num_agents)}
+        self._seen_message_ids = {i: set() for i in range(instance.num_agents)}
 
     def get_observation(
         self, agent_idx: int = 0, response: Optional[Response] = None
@@ -336,22 +357,23 @@ class FactorioGymEnv(gym.Env):
         # Get messages
         messages = namespace.get_messages()
         messages_obs = []
-        latest_timestamp = self.last_message_timestamps[agent_idx]
+        seen = self._seen_message_ids[agent_idx]
 
         for msg in messages:
-            if msg["timestamp"] > self.last_message_timestamps[agent_idx]:
-                messages_obs.append(
-                    AgentMessage(
-                        sender=msg["sender"],
-                        content=msg["message"],
-                        timestamp=msg["timestamp"],
-                    )
+            message_id = msg["messageId"]
+            if message_id in seen:
+                continue
+            seen.add(message_id)
+            messages_obs.append(
+                AgentMessage(
+                    sender=msg["sender"],
+                    content=msg["message"],
+                    timestamp=msg["timestamp"],
                 )
-                latest_timestamp = max(latest_timestamp, msg["timestamp"])
-
-        # Update last message timestamp
-        if messages_obs:
-            self.last_message_timestamps[agent_idx] = latest_timestamp
+            )
+            self.last_message_timestamps[agent_idx] = max(
+                self.last_message_timestamps[agent_idx], msg["timestamp"]
+            )
 
         # Get task verification if available
         task_verification = None
@@ -444,9 +466,9 @@ class FactorioGymEnv(gym.Env):
         if game_state is not None and not isinstance(game_state, GameState):
             raise TypeError("Expected a GameState or a serialized game state")
 
-        self.instance.set_speed_and_unpause(self.instance_speed)
         if game_state is not None:
             self.reset_instance(game_state)
+        self.instance.set_speed_and_unpause(self.instance_speed)
 
         namespace = self.instance.namespaces[agent_idx]
         start_score, _ = namespace.score()
@@ -456,11 +478,15 @@ class FactorioGymEnv(gym.Env):
         )
 
         # Execute the action
+        action_info = {}
         action_score, eval_time, result = self.instance.eval(
-            action.code, agent_idx=agent_idx, timeout=120, raise_timeout=True
+            action.code,
+            agent_idx=agent_idx,
+            timeout=120,
+            raise_timeout=True,
+            action_info=action_info,
         )
-        # Check for errors
-        error_occurred = "error" in result.lower() or "exception: " in result.lower()
+        error_occurred = action_info["error_occurred"]
         # Get task verification if task exists
         task_response = task_success = None
         terminated = truncated = False
@@ -483,9 +509,13 @@ class FactorioGymEnv(gym.Env):
             reward = task_success.meta[REWARD_OVERRIDE_KEY]
         else:
             reward = production_score - start_score
-        reward = float(reward) - self.error_penalty
+        reward = float(reward)
+        if error_occurred:
+            reward -= self.error_penalty
 
-        output_game_state = GameState.from_instance(self.instance)
+        output_game_state = (
+            GameState.from_instance(self.instance) if self.capture_game_state else None
+        )
         # Get post-execution flows and calculate achievements
         current_flows = ProductionFlows.from_dict(namespace._get_production_stats())
         achievements = calculate_achievements(start_production_flows, current_flows)
@@ -526,6 +556,7 @@ class FactorioGymEnv(gym.Env):
             "production_score": production_score,
             "automated_production_score": automated_production_score,
             "policy_execution_time": eval_time,  # Time for Python code execution (seconds)
+            "sleep_duration": action_info["sleep_duration"],
         }
 
         # pause the game until the next step if this is part of a trajectory
@@ -544,13 +575,14 @@ class FactorioGymEnv(gym.Env):
 
     def reset(
         self, options: Optional[Dict[str, Any]] = None, seed: Optional[int] = None
-    ) -> Dict[str, Any]:
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Reset the environment to initial state
 
         Args:
             options: dict containing 'game_state' key with Optional[GameState] value to reset to
-            seed: Not used
+            seed: Optional Gymnasium RNG seed
         """
+        super().reset(seed=seed)
         if options is None:
             options = {}
         game_state = options.get("game_state")
@@ -560,6 +592,8 @@ class FactorioGymEnv(gym.Env):
         self.last_observation = None  # Reset last observation
         # Reset message timestamps
         self.last_message_timestamps = {i: 0.0 for i in range(self.instance.num_agents)}
+        for seen in self._seen_message_ids.values():
+            seen.clear()
         # Convert observation to dictionary to match gym standards
         observation = self.get_observation(0).to_dict()
         info = {}  # Additional info dict per Gym API

@@ -127,7 +127,6 @@ def create_factorio_instances() -> List[FactorioInstance]:
 
 if __name__ == "__main__":
     from inspect_ai import eval
-    from data.vqa.hook import VQAPairsHook
 
     model = ["anthropic/claude-sonnet-4-20250514"]
 
@@ -155,7 +154,6 @@ if __name__ == "__main__":
         limit=10,
         log_dir="../../logs/",
         fail_on_error=0.5,
-        hooks=[VQAPairsHook()],
     )
 
     # Example 2: Run focused nearest buildable task
@@ -164,5 +162,4 @@ if __name__ == "__main__":
     #     model=model,
     #     limit=5,
     #     log_dir="../../logs/",
-    #     hooks=[VQAPairsHook()]
     # )

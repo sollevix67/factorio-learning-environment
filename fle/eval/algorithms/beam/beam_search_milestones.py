@@ -2,7 +2,7 @@ import asyncio
 import logging
 from typing import Any, List, Optional, Tuple
 
-from eval.algorithms.mcts import (
+from fle.eval.algorithms.mcts import (
     InitialPlanOutput,
     PlanningGroupV2,
     PlanOutput,
@@ -24,7 +24,7 @@ from fle.eval.tasks import ThroughputTask
 
 from ..mcts import get_mining_setup
 
-logger = logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 
 class MilestonesBeamSearchExecutor(SupervisedTaskExecutorABC):
@@ -69,7 +69,7 @@ class MilestonesBeamSearchExecutor(SupervisedTaskExecutorABC):
             instance.reset(task.starting_game_state)
             # plan id coincides with instance id it will be evaluated on
             plan_output = PlanOutput(
-                task=TaskOutput(task=task.task), meta={"plan_id": idx}
+                task=TaskOutput(task=task.goal_description), meta={"plan_id": idx}
             )
             entities = instance.namespace.get_entities()
             inventory = instance.namespace.inspect_inventory()
@@ -108,7 +108,7 @@ class MilestonesBeamSearchExecutor(SupervisedTaskExecutorABC):
             for iteration in range(n_iterations):
                 saved_step_ids = []
                 output_dicts = {}
-                for step_idx in range(task.maximum_steps):
+                for step_idx in range(task.trajectory_length):
                     if step_idx == 0:
                         group.plans = await self.generate_plans(
                             task,
@@ -150,7 +150,7 @@ class MilestonesBeamSearchExecutor(SupervisedTaskExecutorABC):
             raise
         finally:
             self.cleanup()
-            return results
+        return results
 
     @retry(wait=wait_exponential(multiplier=1, min=4, max=10))
     async def generate_next_step(self, group, task) -> List[PlanOutput]:
@@ -173,7 +173,7 @@ class MilestonesBeamSearchExecutor(SupervisedTaskExecutorABC):
 
             steps = plan_output.steps
             system_message = self.system_prompt
-            system_message += f"\n\nOBJECTIVE\n\nThe factory you MUST create as follows\nOBJECTIVE: {task.task}."
+            system_message += f"\n\nOBJECTIVE\n\nThe factory you MUST create as follows\nOBJECTIVE: {task.goal_description}."
             conversation = Conversation(
                 messages=[Message(role="system", content=system_message)]
             )
@@ -405,17 +405,16 @@ class MilestonesBeamSearchExecutor(SupervisedTaskExecutorABC):
 
     def evaluate_task(
         self, plan: PlanOutput, group: PlanningGroupV2, task: ThroughputTask
-    ) -> bool:
+    ) -> tuple[bool, dict]:
         instance_id = plan.meta["plan_id"]
         instance = group.evaluator.instances[instance_id]
         check_state = plan.steps[-1].end_state
         instance.reset(check_state)
 
-        task_success, achievements = task.verify(
+        result = task.verify(
             score=plan.steps[-1].program.value,
-            step=len(plan.steps),
             instance=instance,
             step_statistics=plan.steps[-1].program.meta["post_production_flows"],
         )
-
-        return task_success, achievements
+        throughput = result.meta[task.throughput_key]
+        return result.success, {"dynamic": {task.throughput_entity: throughput}}

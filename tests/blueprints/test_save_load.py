@@ -2,7 +2,6 @@ import base64
 import json
 import time
 import zlib
-from copy import deepcopy
 
 import pytest
 
@@ -83,24 +82,39 @@ def test_belt_inserter_chain(game):
     pass
 
 
-def test_save_load1(game):
+@pytest.mark.parametrize("legacy_snapshot", [False, True])
+def test_save_load1(game, monkeypatch, legacy_snapshot):
+    instance = game.instance
     furnace = game.place_entity(
         Prototype.StoneFurnace, Direction.UP, Position(x=5, y=0)
     )
     game.insert_item(Prototype.Coal, furnace, quantity=5)
     game.insert_item(Prototype.IronOre, furnace, quantity=5)
-    game.move_to(Position(x=20, y=20))
-    game.instance.set_speed(1)
+    game.sleep(1)
+    instance.pause()
+    monkeypatch.setattr(instance.game_control, "reset_paused", True)
+
+    read_tick = "/sc rcon.print(game.tick)"
+    tick = instance.rcon_client.send_command(read_tick)
     entities = game._save_entity_state(distance=30, player_entities=True)
-    copied_entities = deepcopy(entities)
-    game.instance.reset()
-    assert game._load_entity_state(entities)
-    entities = game._save_entity_state(distance=30, player_entities=True)
-    game.instance.set_speed(1)
-    assert (
-        copied_entities[0]["burner"]["inventory"]["coal"]
-        == entities[0]["burner"]["inventory"]["coal"]
+    saved_burner = next(
+        entity["burner"] for entity in entities if entity["name"] == "stone-furnace"
     )
+    assert saved_burner["currently_burning"] == "coal"
+    expected_burner = saved_burner.copy()
+    if legacy_snapshot:
+        saved_burner["currently_burning"] = "[LuaItemPrototype: coal (item)]"
+
+    instance.reset()
+    assert game._load_entity_state(entities)
+    restored_entities = game._save_entity_state(distance=30, player_entities=True)
+    restored_burner = next(
+        entity["burner"]
+        for entity in restored_entities
+        if entity["name"] == "stone-furnace"
+    )
+    assert instance.rcon_client.send_command(read_tick) == tick
+    assert restored_burner == expected_burner
 
 
 def test_snapshot_restores_buildings_far_from_origin(game):
@@ -120,6 +134,49 @@ def test_snapshot_restores_buildings_far_from_origin(game):
     instance.reset(GameState.parse_raw(GameState.from_instance(instance).to_raw()))
 
     assert rcon.send_command(count_belts) == "1"
+
+
+def test_snapshot_restores_fluids_and_modules(game):
+    instance = game.instance
+    rcon = instance.rcon_client
+    rcon.send_command(
+        "/sc local surface = game.surfaces[1]; "
+        "local tiles = {}; "
+        'for x=14,36 do for y=14,26 do table.insert(tiles, {name="grass-1", position={x,y}}) end end; '
+        "surface.set_tiles(tiles); "
+        'local tank = surface.create_entity{name="storage-tank", position={17.5,20.5}, force="player"}; '
+        'tank.fluidbox[1] = {name="water", amount=500, temperature=15}; '
+        'local boiler = surface.create_entity{name="boiler", position={23.5,20.5}, force="player"}; '
+        'boiler.fluidbox[2] = {name="steam", amount=25, temperature=165}; '
+        'local assembler = surface.create_entity{name="assembling-machine-3", position={29.5,20.5}, force="player"}; '
+        'assembler.set_recipe("iron-gear-wheel"); '
+        'assembler.get_module_inventory().insert{name="speed-module",count=1}; '
+        'local lab = surface.create_entity{name="lab", position={34.5,20.5}, force="player"}; '
+        'lab.get_module_inventory().insert{name="speed-module",count=1}'
+    )
+    measure = (
+        "/sc local surface = game.surfaces[1]; "
+        'local tank = surface.find_entity("storage-tank", {17.5,20.5}); '
+        'local boiler = surface.find_entity("boiler", {23.5,20.5}); '
+        'local assembler = surface.find_entity("assembling-machine-3", {29.5,20.5}); '
+        'local lab = surface.find_entity("lab", {34.5,20.5}); '
+        "local steam = boiler.fluidbox[2]; "
+        'rcon.print((tank.fluidbox[1] and tank.fluidbox[1].amount or 0)..","..'
+        '(steam and steam.amount or 0)..","..(steam and steam.temperature or 0)..","..'
+        'assembler.get_module_inventory().get_item_count("speed-module")..","..'
+        'lab.get_module_inventory().get_item_count("speed-module"))'
+    )
+    expected = "500,25,165,1,1"
+    assert rcon.send_command(measure) == expected
+    snapshot = GameState.from_instance(instance)
+    entities = json.loads(zlib.decompress(base64.b64decode(snapshot.entities)))
+    tank = next(entity for entity in entities if entity["name"] == "storage-tank")
+    tank["fluid_box"] = list(tank["fluid_box"].values())
+    snapshot.entities = base64.b64encode(zlib.compress(json.dumps(entities).encode())).decode()
+
+    instance.reset(GameState.parse_raw(snapshot.to_raw()))
+
+    assert rcon.send_command(measure) == expected
 
 
 def test_benchmark(game):

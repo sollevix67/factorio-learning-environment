@@ -117,7 +117,7 @@ class GymTrajectoryRunner:
             except Exception as e:
                 print(f"Warning: Failed to log to WandB: {e}")
 
-    async def create_program_from_policy(
+    def create_program_from_policy(
         self,
         policy,
         agent_idx: int,
@@ -127,6 +127,7 @@ class GymTrajectoryRunner:
         achievements: Dict[str, Any],
         game_state: GameState,
         production_score: float,
+        step: int,
     ) -> Program:
         """Create a Program object from a Policy and environment results
 
@@ -139,15 +140,12 @@ class GymTrajectoryRunner:
             achievements: The achievements dictionary from the environment
             game_state: The current game state
             production_score: The production score from the environment
+            step: The number of steps completed by this agent
 
         Returns:
             Program object with all necessary metadata and results
         """
-        messages = policy.input_conversation.model_dump()["messages"]
-        depth = len(messages) - 2
-
-        # Create program from policy with environment results
-        program = Program(
+        return Program(
             code=policy.code,
             conversation=policy.input_conversation,
             response=response,
@@ -168,49 +166,57 @@ class GymTrajectoryRunner:
                 "sweep_id": os.getenv("FLE_SWEEP_ID", "unknown"),
                 "production_score": production_score,
             },
-            depth=depth,
+            depth=2 * step,
         )
-        if self.config.version and self.db_client is not None:
-            saved_program = await self.db_client.create_program(program)
-            program.id = saved_program.id
 
-        return program
-
-    async def _initialize_trajectory_state(self) -> Tuple[GameState, List[int]]:
+    async def _initialize_trajectory_state(
+        self,
+    ) -> Tuple[Optional[GameState], List[int]]:
         """Initialize trajectory state, either from resume or fresh start
 
         Returns:
             Tuple of (current_state, agent_steps)
         """
         current_state = None
+        latest_checkpoint_id = -1
         agent_steps = [0] * len(self.agents)
+        saved_conversations = [None] * len(self.agents)
 
         if self.config.version and self.db_client is not None:
             for agent_idx in range(len(self.agents)):
                 (
-                    current_state,
+                    saved_state,
                     agent_conversation,
-                    parent_id,
+                    checkpoint_id,
                     depth,
                 ) = await self.db_client.get_resume_state(
                     resume_version=self.config.version,
                     process_id=self.process_id,
                     agent_idx=agent_idx,
                 )
-                if current_state:
-                    agent_steps[agent_idx] = depth
-                    self.agents[agent_idx].reset(agent_conversation)
+                if saved_state is not None:
+                    agent_steps[agent_idx] = depth or 0
+                    saved_conversations[agent_idx] = agent_conversation
+                    if current_state is None or (
+                        checkpoint_id is not None
+                        and checkpoint_id > latest_checkpoint_id
+                    ):
+                        current_state = saved_state
+                        latest_checkpoint_id = (
+                            checkpoint_id if checkpoint_id is not None else -1
+                        )
 
         if not current_state:
             current_state = self.config.task.starting_game_state
 
         self.gym_env.reset(options={"game_state": current_state})
-        # Initialize agent conversations
         for agent_idx, agent in enumerate(self.agents):
-            conversation = Conversation()
-            initial_obs = self.gym_env.unwrapped.get_observation(agent_idx)
-            formatted_obs = agent.observation_formatter.format(initial_obs).raw_str
-            conversation.add_user_message(formatted_obs)
+            conversation = saved_conversations[agent_idx]
+            if conversation is None:
+                conversation = Conversation()
+                initial_obs = self.gym_env.unwrapped.get_observation(agent_idx)
+                formatted_obs = agent.observation_formatter.format(initial_obs).raw_str
+                conversation.add_user_message(formatted_obs)
             agent.reset(conversation)
 
         return current_state, agent_steps
@@ -258,7 +264,7 @@ class GymTrajectoryRunner:
                     done = terminated or truncated
 
                     # Create program from policy with environment results
-                    program = await self.create_program_from_policy(
+                    program = self.create_program_from_policy(
                         policy=policy,
                         agent_idx=agent_idx,
                         reward=reward,
@@ -267,12 +273,16 @@ class GymTrajectoryRunner:
                         achievements=info["achievements"],
                         game_state=output_game_state,
                         production_score=production_score,
+                        step=agent_steps[agent_idx],
                     )
 
                     # Update agent's conversation with the program and its results
                     await agent.update_conversation(
                         observation, previous_program=program
                     )
+                    if self.config.version and self.db_client is not None:
+                        program.conversation = agent.conversation
+                        program = await self.db_client.create_program(program)
 
                     # Consolidate all trajectory logging operations
                     self._log_trajectory_state(

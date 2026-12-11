@@ -24,7 +24,6 @@ from data.vqa.tasks.blueprints.basic.solver import (
     generate_counting_questions,
 )
 
-from data.vqa.hook import *
 
 from inspect_ai import eval
 from dotenv import load_dotenv

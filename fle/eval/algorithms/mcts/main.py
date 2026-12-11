@@ -2,9 +2,8 @@ import os
 import asyncio
 from dotenv import load_dotenv
 from fle.commons.cluster_ips import get_local_container_ips
-from fle.commons.db_client import DBClient
+from fle.commons.db_client import create_db_client
 from fle.eval.algorithms.mcts import MCTSFactory
-from fle.eval.open.plots.run_results import RunResults
 from fle.env import FactorioInstance
 import concurrent.futures
 from typing import List, Tuple
@@ -62,20 +61,9 @@ Do not encapsulate your code in a function - just write it as if you were typing
 You are now ready to begin playing FactoryEnv! Good luck!
 """
 
-with open("../TEST_PROMPT.md", "r") as f:
-    TEST_PROMPT = f.read()
-
-
 async def main():
     try:
-        db_client = DBClient(
-            max_conversation_length=40,
-            host=os.getenv("SKILLS_DB_HOST"),
-            port=os.getenv("SKILLS_DB_PORT"),
-            dbname=os.getenv("SKILLS_DB_NAME"),
-            user=os.getenv("SKILLS_DB_USER"),
-            password=os.getenv("SKILLS_DB_PASSWORD"),
-        )
+        db_client = await create_db_client(max_conversation_length=40)
     except Exception:
         print(
             "\033[91mError connecting to the database. Please check your credentials and try again.\033[91m"
@@ -84,6 +72,11 @@ async def main():
 
     # Get largest version from DB for initialisation purposes. If no versions exist, start at 0.
     largest_version_to_date = await db_client.get_largest_version()
+
+    factory = MCTSFactory()
+    mcts_config, sampler_config = factory.get_config_from_cli(
+        default_version=largest_version_to_date + 1
+    )
 
     # Initialize components
     try:
@@ -96,22 +89,9 @@ async def main():
         )
         return
 
-    prompt = (
-        SYSTEM_PROMPT
-        + "\n\n"
-        + instances[0].get_system_prompt()
-        + "\n\nExamples:\n```\n"
-        + TEST_PROMPT
-        + "\n```"
-    )
-
-    # Get configuration from CLI/interactive prompts
-    factory = MCTSFactory()
-    mcts_config, sampler_config = factory.get_config_from_cli(
-        default_version=largest_version_to_date + 1
-    )
-
-    mcts_config.system_prompt = prompt
+    if not instances:
+        raise ValueError("MCTS requires Factorio instances.")
+    mcts_config.system_prompt = SYSTEM_PROMPT + "\n\n" + instances[0].get_system_prompt()
 
     # Initialize factory singleton
     factory.initialize(
@@ -124,6 +104,8 @@ async def main():
     # Run search
     print("Starting MCTS search...")
     await mcts.search(n_iterations=1000, skip_failures=mcts_config.skip_failures)
+
+    from fle.eval.open.plots.run_results import RunResults
 
     run = RunResults(version=mcts_config.version, db_client=db_client)
     run.save_plots()
